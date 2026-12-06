@@ -133,14 +133,14 @@ struct StockRow: View {
         HStack(spacing: 12) {
             StockAvatar(stock: stock)
             VStack(alignment: .leading, spacing: 3) {
+                Text(stock.name).font(.body.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 6) {
-                    Text(stock.name).font(.body.weight(.semibold)).lineLimit(1)
+                    Text(stock.kind == .etf ? stock.code : [stock.code, stock.industry].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     if stock.kind == .etf { KindBadge(kind: .etf) }
                 }
-                Text([stock.code, stock.industry].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 4) {
@@ -207,6 +207,8 @@ struct MetricTile: View {
             Label(title, systemImage: symbol)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             Text(value)
                 .font(.title3.weight(.semibold).monospacedDigit())
                 .lineLimit(1)

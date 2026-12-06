@@ -113,6 +113,7 @@ struct StockDetailView: View {
                          : "現價比合理價高 \(Format.percent(-valuation.discount))")
                     Spacer()
                     Text(confidenceText(valuation))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .font(.subheadline)
@@ -148,10 +149,14 @@ struct StockDetailView: View {
 
     private func metrics(_ stock: StockSummary) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-            MetricTile(title: stock.kind == .etf ? "成分股本益比" : "本益比", value: Format.number(stock.per), symbol: "chart.bar")
-            MetricTile(title: stock.kind == .etf ? "成分股本淨比" : "本淨比", value: Format.number(stock.pbr), symbol: "building.columns")
+            MetricTile(title: stock.kind == .etf ? "加權本益比" : "本益比", value: Format.number(stock.per), symbol: "chart.bar")
+            MetricTile(title: stock.kind == .etf ? "加權本淨比" : "本淨比", value: Format.number(stock.pbr), symbol: "building.columns")
             MetricTile(title: "殖利率", value: Format.percentNumber(stock.dividendYield), symbol: "percent")
-            MetricTile(title: "近 4 季 EPS", value: Format.number(stock.epsTTM), symbol: "dollarsign.circle")
+            if stock.kind == .etf {
+                MetricTile(title: "近一年配息", value: Format.number(detail?.cashDividendTTM), symbol: "dollarsign.circle")
+            } else {
+                MetricTile(title: "近 4 季 EPS", value: Format.number(stock.epsTTM), symbol: "dollarsign.circle")
+            }
             MetricTile(title: "連續配息", value: stock.consecutiveDividendYears.map { "\($0) 年" } ?? "—", symbol: "calendar")
             MetricTile(title: "成交量", value: "\(Format.lots(stock.volume)) 張", symbol: "arrow.left.arrow.right")
         }
