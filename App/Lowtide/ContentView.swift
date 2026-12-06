@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(MarketStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("acceptedDisclaimer") private var acceptedDisclaimer = false
 
     var body: some View {
@@ -18,6 +19,10 @@ struct ContentView: View {
         .tint(Theme.accent)
         .fontDesign(.rounded)
         .task { await store.refresh() }
+        // 從背景切回來時重新下載，避免一直看到舊資料。
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await store.refresh() } }
+        }
         .sheet(isPresented: Binding(get: { !acceptedDisclaimer }, set: { _ in })) {
             DisclaimerSheet { acceptedDisclaimer = true }
                 .interactiveDismissDisabled()
