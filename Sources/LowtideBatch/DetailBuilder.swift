@@ -22,6 +22,17 @@ enum TaipeiDate {
         string(calendar.date(byAdding: .day, value: -days, to: date)!)
     }
 
+    static func date(_ text: String) -> Date? {
+        let parts = text.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+    }
+
+    static func shift(_ text: String, days: Int) -> String {
+        guard let date = date(text), let shifted = calendar.date(byAdding: .day, value: days, to: date) else { return text }
+        return string(shifted)
+    }
+
     private static func pad(_ value: Int) -> String {
         value < 10 ? "0\(value)" : "\(value)"
     }
@@ -32,56 +43,8 @@ func roundTo(_ value: Double, _ digits: Int = 2) -> Double {
     return (value * factor).rounded() / factor
 }
 
+/// 用官方全市場歷史組出每一檔的明細。
 enum DetailBuilder {
-    static func build(
-        code: String,
-        name: String,
-        kind: SecurityKind,
-        today: String,
-        ratios: [FinMindClient.RatioRow],
-        statements: [FinMindClient.StatementRow],
-        dividends: [FinMindClient.DividendRow],
-        prices: [FinMindClient.PriceRow] = []
-    ) -> StockDetail {
-        let sortedPrices = prices.filter { $0.close > 0 }.sorted { $0.date < $1.date }
-        let splits = detectSplits(sortedPrices)
-        let events = dividendEvents(dividends, splits: splits)
-        let quarterly = quarterlyEPS(statements)
-        let (years, ttm, latestEx) = dividendYears(events, today: today)
-        let sortedRatios = ratios.sorted { $0.date < $1.date }
-        let from = sortedRatios.first?.date ?? today
-        let to = sortedRatios.last?.date ?? today
-
-        // 殖利率歷史：股票用 FinMind 的每日殖利率；ETF 用股價與近 12 個月配息自行計算（已調整分割）。
-        let yieldStats: RatioStats?
-        if kind == .stock {
-            yieldStats = ValuationEngine.stats(sortedRatios.compactMap(\.dividend_yield), from: from, to: to)
-        } else {
-            let series = trailingYields(prices: sortedPrices, events: events, splits: splits)
-            yieldStats = ValuationEngine.stats(series.map(\.yield), from: series.first?.date ?? today, to: series.last?.date ?? today)
-        }
-
-        let note = splits.isEmpty ? nil : "歷史股利已依股票分割調整（" + splits
-            .map { "\($0.date) 1 拆 \(Int($0.factor))" }
-            .joined(separator: "、") + "）"
-
-        return StockDetail(
-            code: code,
-            name: name,
-            kind: kind,
-            updatedAt: today,
-            quarterlyEPS: quarterly,
-            dividends: years,
-            cashDividendTTM: ttm,
-            latestExDividendDate: latestEx,
-            perStats: ValuationEngine.stats(sortedRatios.compactMap(\.PER), from: from, to: to).map(rounded),
-            pbrStats: ValuationEngine.stats(sortedRatios.compactMap(\.PBR), from: from, to: to).map(rounded),
-            yieldStats: yieldStats.map(rounded),
-            monthly: monthly(sortedRatios),
-            adjustmentNote: note
-        )
-    }
-
     struct Split {
         var date: String
         var factor: Double
@@ -93,13 +56,67 @@ enum DetailBuilder {
         var stock: Double
     }
 
-    /// 相鄰兩個交易日收盤價相差接近整數倍（2、3、4…）視為股票分割。
-    static func detectSplits(_ sortedPrices: [FinMindClient.PriceRow]) -> [Split] {
+    static func build(
+        code: String,
+        name: String,
+        kind: SecurityKind,
+        today: String,
+        ratioSeries: [(date: String, point: OfficialHistory.RatioPoint)],
+        etfSeries: [(date: String, close: Double)],
+        dividends: [OfficialHistory.DividendRecord],
+        quarterlyEPS: [QuarterEPS],
+        epsUpdatedAt: String?
+    ) -> StockDetail {
+        let splits = kind == .etf ? detectSplits(etfSeries) : []
+        let events = dividendEvents(dividends, splits: splits)
+        let (years, ttm, latestEx) = dividendYears(events, today: today)
+
+        var perStats: RatioStats?
+        var pbrStats: RatioStats?
+        var yieldStats: RatioStats?
+        var monthly: [MonthlyRatio] = []
+
+        if kind == .stock {
+            let from = ratioSeries.first?.date ?? today
+            let to = ratioSeries.last?.date ?? today
+            perStats = ValuationEngine.stats(ratioSeries.compactMap(\.point.per), from: from, to: to)
+            pbrStats = ValuationEngine.stats(ratioSeries.compactMap(\.point.pbr), from: from, to: to)
+            yieldStats = ValuationEngine.stats(ratioSeries.compactMap(\.point.yield), from: from, to: to)
+            monthly = monthlyRatios(ratioSeries)
+        } else {
+            let series = trailingYields(prices: etfSeries, events: events, splits: splits)
+            yieldStats = ValuationEngine.stats(series.map(\.yield), from: series.first?.date ?? today, to: series.last?.date ?? today)
+        }
+
+        let note = splits.isEmpty ? nil : "歷史股利已依股票分割調整（" + splits
+            .map { "約 \($0.date) 1 拆 \(Int($0.factor))" }
+            .joined(separator: "、") + "）"
+
+        return StockDetail(
+            code: code,
+            name: name,
+            kind: kind,
+            updatedAt: today,
+            quarterlyEPS: quarterlyEPS,
+            dividends: years,
+            cashDividendTTM: ttm,
+            latestExDividendDate: latestEx,
+            perStats: perStats.map(rounded),
+            pbrStats: pbrStats.map(rounded),
+            yieldStats: yieldStats.map(rounded),
+            monthly: monthly,
+            adjustmentNote: note,
+            epsUpdatedAt: epsUpdatedAt
+        )
+    }
+
+    /// 相鄰兩個取樣的收盤價相差接近整數倍（2、3、4…）視為股票分割。每週取樣，所以容許 15% 誤差。
+    static func detectSplits(_ prices: [(date: String, close: Double)]) -> [Split] {
         var splits: [Split] = []
-        for (previous, current) in zip(sortedPrices, sortedPrices.dropFirst()) {
+        for (previous, current) in zip(prices, prices.dropFirst()) where current.close > 0 {
             let ratio = previous.close / current.close
             let factor = ratio.rounded()
-            if factor >= 2, abs(ratio - factor) / factor < 0.08 {
+            if factor >= 2, abs(ratio - factor) / factor < 0.15 {
                 splits.append(Split(date: current.date, factor: factor))
             }
         }
@@ -111,25 +128,19 @@ enum DetailBuilder {
         splits.filter { $0.date > date }.reduce(1) { $0 * $1.factor }
     }
 
-    /// 整理成除權息事件，分割前的金額換算成分割後的每股金額。
-    static func dividendEvents(_ rows: [FinMindClient.DividendRow], splits: [Split]) -> [DividendEvent] {
-        rows.compactMap { row in
-            let cash = (row.CashEarningsDistribution ?? 0) + (row.CashStatutorySurplus ?? 0)
-            let stock = (row.StockEarningsDistribution ?? 0) + (row.StockStatutorySurplus ?? 0)
-            guard cash > 0 || stock > 0 else { return nil }
-            let exDate = [row.CashExDividendTradingDate, row.StockExDividendTradingDate]
-                .compactMap { $0 }
-                .first { !$0.isEmpty } ?? row.date
-            let factor = splitFactor(before: exDate, splits: splits)
-            return DividendEvent(exDate: exDate, cash: cash / factor, stock: stock / factor)
-        }
-        .sorted { $0.exDate < $1.exDate }
+    static func dividendEvents(_ records: [OfficialHistory.DividendRecord], splits: [Split]) -> [DividendEvent] {
+        records
+            .map { record in
+                let factor = splitFactor(before: record.date, splits: splits)
+                return DividendEvent(exDate: record.date, cash: record.cash / factor, stock: record.stock / factor)
+            }
+            .sorted { $0.exDate < $1.exDate }
     }
 
-    /// 每個交易日的「近 12 個月現金股利 ÷ 收盤價」（%）。
+    /// 每個取樣日的「近 12 個月現金股利 ÷ 收盤價」（%）。
     /// 從第一次配息滿一年後才開始算，避免第一年只配了一部分而低估殖利率。
     static func trailingYields(
-        prices: [FinMindClient.PriceRow], events: [DividendEvent], splits: [Split]
+        prices: [(date: String, close: Double)], events: [DividendEvent], splits: [Split]
     ) -> [(date: String, yield: Double)] {
         let cashEvents = events.filter { $0.cash > 0 }
         guard let first = cashEvents.first else { return [] }
@@ -144,29 +155,6 @@ enum DetailBuilder {
             guard cash > 0, close > 0 else { return nil }
             return (price.date, cash / close * 100)
         }
-    }
-
-    /// 財報日期 → 季別：03-31 → Q1 … 12-31 → Q4。保留最近 12 季。
-    static func quarterlyEPS(_ rows: [FinMindClient.StatementRow]) -> [QuarterEPS] {
-        var byPeriod: [String: Double] = [:]
-        for row in rows where row.type == "EPS" {
-            guard let value = row.value, row.date.count >= 7 else { continue }
-            let year = row.date.prefix(4)
-            let quarter: String
-            switch row.date.dropFirst(5).prefix(2) {
-            case "03": quarter = "Q1"
-            case "06": quarter = "Q2"
-            case "09": quarter = "Q3"
-            case "12": quarter = "Q4"
-            default: continue
-            }
-            byPeriod["\(year)\(quarter)"] = value
-        }
-        return byPeriod
-            .map { QuarterEPS(period: $0.key, eps: roundTo($0.value)) }
-            .sorted { $0.period < $1.period }
-            .suffix(12)
-            .map { $0 }
     }
 
     /// 依除權息日所在年份加總股利；回傳年度表、近 12 個月現金股利、最近一次除權息日。
@@ -200,20 +188,37 @@ enum DetailBuilder {
         return (years, cashTTM > 0 ? roundTo(cashTTM, 4) : nil, latestEx)
     }
 
-    /// 每月最後一個交易日的本益比與本淨比。
-    static func monthly(_ sortedRatios: [FinMindClient.RatioRow]) -> [MonthlyRatio] {
-        var lastByMonth: [String: FinMindClient.RatioRow] = [:]
-        for row in sortedRatios {
-            lastByMonth[String(row.date.prefix(7))] = row
+    /// 財報日期 → 季別：03-31 → Q1 … 12-31 → Q4。保留最近 12 季。
+    static func quarterlyEPS(_ rows: [FinMindClient.StatementRow]) -> [QuarterEPS] {
+        var byPeriod: [String: Double] = [:]
+        for row in rows where row.type == "EPS" {
+            guard let value = row.value, row.date.count >= 7 else { continue }
+            let year = row.date.prefix(4)
+            let quarter: String
+            switch row.date.dropFirst(5).prefix(2) {
+            case "03": quarter = "Q1"
+            case "06": quarter = "Q2"
+            case "09": quarter = "Q3"
+            case "12": quarter = "Q4"
+            default: continue
+            }
+            byPeriod["\(year)\(quarter)"] = value
+        }
+        return byPeriod
+            .map { QuarterEPS(period: $0.key, eps: roundTo($0.value)) }
+            .sorted { $0.period < $1.period }
+            .suffix(12)
+            .map { $0 }
+    }
+
+    /// 每月最後一個取樣的本益比與本淨比。
+    static func monthlyRatios(_ series: [(date: String, point: OfficialHistory.RatioPoint)]) -> [MonthlyRatio] {
+        var lastByMonth: [String: OfficialHistory.RatioPoint] = [:]
+        for item in series {
+            lastByMonth[String(item.date.prefix(7))] = item.point
         }
         return lastByMonth
-            .map { month, row in
-                MonthlyRatio(
-                    month: month,
-                    per: row.PER.flatMap { $0 > 0 ? roundTo($0) : nil },
-                    pbr: row.PBR.flatMap { $0 > 0 ? roundTo($0) : nil }
-                )
-            }
+            .map { MonthlyRatio(month: $0.key, per: $0.value.per.map { roundTo($0) }, pbr: $0.value.pbr.map { roundTo($0) }) }
             .sorted { $0.month < $1.month }
     }
 

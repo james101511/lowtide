@@ -1,18 +1,22 @@
 import Foundation
 import LowtideCore
 
-/// 每日批次：
-/// 1. 抓證交所、櫃買中心全市場收盤價與本益比（4 次呼叫）。
-/// 2. 從 FinMind 回補或更新最多 `MAX_REFRESH` 檔的明細（EPS、股利、5 年本益比 / 本淨比 / 殖利率）。
-///    尚未有明細的先做（成交量大的優先），其餘依最後更新日期由舊到新輪流更新。
-/// 3. 用明細算出每檔的合理價，寫出 `stocks.json` 與 `meta.json`。
+/// 每日批次：全部使用證交所、櫃買中心的「全市場」資料，不需要逐檔抓。
+///
+/// 1. 當日收盤價、本益比、本淨比、殖利率（4 次呼叫）。
+/// 2. 補齊 5 年歷史：每週取一個交易日的全市場本益比、本淨比、殖利率與 ETF 收盤價，
+///    存到 `data/history/`。第一次約 260 週，之後每週只多 1 週。
+/// 3. 除權息：每年一次呼叫，今年與去年每次重抓。
+/// 4. EPS（只用於個股頁圖表）：從 FinMind 每次更新最多 `MAX_REFRESH` 檔，每檔 1 次呼叫。
+/// 5. 用歷史組出每一檔的明細與合理價，寫出 `stocks.json`、`meta.json`、`stocks/<代號>.json`。
 ///
 /// 環境變數：
 /// - `DATA_DIR`：輸出資料夾，預設 `data`
-/// - `FINMIND_TOKEN`：FinMind token，可不填（額度較低）
-/// - `MAX_REFRESH`：本次最多更新幾檔明細，預設 150
-/// - `FINMIND_DELAY`：每次呼叫 FinMind 間隔秒數，預設 0.5
-/// - `REFRESH_CODES`：優先更新的代號，逗號分隔（例如 `2330,0050`）
+/// - `HISTORY_BUDGET`：本次最多查詢幾個歷史日期，預設 400（足夠一次補齊 5 年）
+/// - `MAX_REFRESH`：本次最多更新幾檔 EPS，預設 300
+/// - `REFRESH_CODES`：優先更新 EPS 的代號，逗號分隔
+/// - `FINMIND_TOKEN`：FinMind token，可不填
+/// - `TWSE_DELAY`：證交所請求間隔秒數，預設 3
 @main
 struct LowtideBatch {
     static func main() async {
@@ -29,15 +33,18 @@ struct Config {
     var dataDirectory: URL
     var token: String?
     var maxRefresh: Int
+    var historyBudget: Int
     var delay: TimeInterval
     var priorityCodes: [String] = []
 
     static func fromEnvironment() -> Config {
         let env = ProcessInfo.processInfo.environment
+        if let delay = env["TWSE_DELAY"].flatMap(Double.init) { OfficialHistory.twseDelay = delay }
         return Config(
             dataDirectory: URL(fileURLWithPath: env["DATA_DIR"] ?? "data", isDirectory: true),
             token: env["FINMIND_TOKEN"].flatMap { $0.isEmpty ? nil : $0 },
-            maxRefresh: env["MAX_REFRESH"].flatMap(Int.init) ?? 150,
+            maxRefresh: env["MAX_REFRESH"].flatMap(Int.init) ?? 300,
+            historyBudget: env["HISTORY_BUDGET"].flatMap(Int.init) ?? 400,
             delay: env["FINMIND_DELAY"].flatMap(Double.init) ?? 0.5,
             priorityCodes: (env["REFRESH_CODES"] ?? "")
                 .split(separator: ",")
@@ -62,14 +69,17 @@ struct Runner {
 
     /// 官方資料少於這個數量就視為異常，不覆蓋舊資料。
     static let minimumQuotes = 1500
+    static let historyYears = 5
 
     func run() async throws {
         let now = Date()
         let today = TaipeiDate.string(now)
         let referenceYear = TaipeiDate.year(now)
         let store = DataStore(root: config.dataDirectory)
+        let history = HistoryStore(root: config.dataDirectory.appendingPathComponent("history", isDirectory: true))
         var notes: [String] = []
 
+        // 1. 當日資料
         log("抓取證交所、櫃買中心當日資料…")
         var quotes = try await OfficialSources.fetchQuotes()
         quotes = Dictionary(quotes.map { ($0.code, $0) }, uniquingKeysWith: { first, _ in first })
@@ -79,12 +89,45 @@ struct Runner {
         let tradeDate = quotes.map(\.date).max() ?? today
         log("共 \(quotes.count) 檔（交易日 \(tradeDate)），本益比資料 \(ratios.count) 檔")
 
+        // 2–3. 歷史與除權息
+        let updater = HistoryUpdater(store: history, log: log)
+        do {
+            let added = try await updater.updateWeeklySamples(today: now, years: Self.historyYears, budget: config.historyBudget)
+            log("歷史取樣新增 \(added) 週")
+        } catch {
+            notes.append("歷史資料更新中斷：\(error)")
+            log("⚠️ 歷史資料更新中斷：\(error)")
+        }
+        let cutoff = TaipeiDate.shift(DetailBuilder.shiftYear(today, by: -Self.historyYears), days: -7)
+        history.prune(before: cutoff)
+        do {
+            let years = try await updater.updateDividends(currentYear: referenceYear, years: 10)
+            log("除權息資料更新 \(years) 年")
+        } catch {
+            notes.append("除權息資料更新中斷：\(error)")
+            log("⚠️ 除權息資料更新中斷：\(error)")
+        }
+
+        let dates = history.ratioDates().filter { $0 >= cutoff }
+        var ratioHistory: [String: [(date: String, point: OfficialHistory.RatioPoint)]] = [:]
+        var etfHistory: [String: [(date: String, close: Double)]] = [:]
+        for date in dates {
+            for (code, point) in history.ratios(on: date) { ratioHistory[code, default: []].append((date, point)) }
+            for (code, close) in history.etfCloses(on: date) { etfHistory[code, default: []].append((date, close)) }
+        }
+        var dividendHistory: [String: [OfficialHistory.DividendRecord]] = [:]
+        for year in history.dividendYears() {
+            for record in history.dividends(year: year) ?? [] { dividendHistory[record.code, default: []].append(record) }
+        }
+        log("歷史：\(dates.count) 週（\(dates.first ?? "—") ～ \(dates.last ?? "—")），除權息 \(history.dividendYears().count) 年")
+        if dates.count < 40 { notes.append("歷史只有 \(dates.count) 週，部分估值方法暫時無法計算") }
+
+        // 產業別
         let previous = store.loadSnapshot()
         var industries = Dictionary(
             (previous?.stocks ?? []).compactMap { stock in stock.industry.map { (stock.code, $0) } },
             uniquingKeysWith: { first, _ in first }
         )
-
         let finMind = FinMindClient(token: config.token, delay: config.delay)
         do {
             var seen = Set<String>()
@@ -97,110 +140,100 @@ struct Runner {
             }
         } catch {
             notes.append("產業別沿用上次資料：\(error)")
-            log("⚠️ 產業別更新失敗：\(error)")
         }
 
-        var details = store.loadDetails()
-        log("已有明細 \(details.count) 檔")
-
-        let queue = refreshQueue(quotes: quotes, details: details, today: today)
-        log("本次預計更新 \(queue.count) 檔明細（上限 \(config.maxRefresh)）")
+        // 4. EPS（顯示用）
+        let existing = store.loadDetails()
+        var eps: [String: (quarters: [QuarterEPS], updatedAt: String?)] = existing.mapValues { ($0.quarterlyEPS, $0.epsUpdatedAt) }
+        let epsQueue = epsRefreshQueue(quotes: quotes, existing: existing, today: today)
         var refreshed = 0
-        var consecutiveFailures = 0
-        for (index, quote) in queue.enumerated() {
+        for quote in epsQueue {
             do {
-                let detail = try await fetchDetail(quote, client: finMind, now: now, today: today)
-                try store.save(detail)
-                details[quote.code] = detail
+                let rows = try await finMind.statements(quote.code, since: TaipeiDate.string(daysBefore: 3 * 365 + 1, from: now))
+                eps[quote.code] = (DetailBuilder.quarterlyEPS(rows), today)
                 refreshed += 1
-                consecutiveFailures = 0
-                if (index + 1) % 25 == 0 { log("  已更新 \(index + 1) / \(queue.count)") }
-            } catch let error as FinMindError {
-                if case .quota = error {
-                    notes.append("FinMind 額度用完，本次只更新 \(refreshed) 檔明細")
-                    log("⚠️ \(error)，停止更新明細")
-                    break
-                }
-                consecutiveFailures += 1
-                log("⚠️ \(quote.code) 明細更新失敗：\(error)")
-            } catch {
-                consecutiveFailures += 1
-                log("⚠️ \(quote.code) 明細更新失敗：\(error)")
-            }
-            if consecutiveFailures >= 10 {
-                notes.append("連續 10 檔明細更新失敗，提前停止")
-                log("⚠️ 連續失敗 10 次，停止更新明細")
+                if refreshed % 50 == 0 { log("  EPS 已更新 \(refreshed) / \(epsQueue.count)") }
+            } catch FinMindError.quota(let message) {
+                notes.append("FinMind 額度用完，本次 EPS 只更新 \(refreshed) 檔（\(message)）")
+                log("⚠️ FinMind 額度用完，停止更新 EPS")
                 break
+            } catch {
+                log("⚠️ \(quote.code) EPS 更新失敗：\(error)")
             }
+        }
+        log("EPS 更新 \(refreshed) 檔")
+
+        // 5. 明細與摘要
+        var written = 0
+        var summaries: [StockSummary] = []
+        for quote in quotes {
+            let detail = DetailBuilder.build(
+                code: quote.code, name: quote.name, kind: quote.kind, today: today,
+                ratioSeries: ratioHistory[quote.code] ?? [],
+                etfSeries: quote.kind == .etf ? (etfHistory[quote.code] ?? []) : [],
+                dividends: dividendHistory[quote.code] ?? [],
+                quarterlyEPS: eps[quote.code]?.quarters ?? [],
+                epsUpdatedAt: eps[quote.code]?.updatedAt
+            )
+            if hasChanged(detail, from: existing[quote.code]) {
+                try store.save(detail)
+                written += 1
+            }
+            summaries.append(summary(
+                for: quote, ratio: ratios[quote.code], detail: detail,
+                industry: industries[quote.code], referenceYear: referenceYear
+            ))
         }
 
-        let summaries = quotes.map { quote in
-            summary(for: quote, ratio: ratios[quote.code], detail: details[quote.code],
-                    industry: industries[quote.code], referenceYear: referenceYear)
-        }
         let generatedAt = ISO8601DateFormatter().string(from: now)
         let valued = summaries.filter { $0.valuation != nil }.count
-
         try store.save(MarketSnapshot(date: tradeDate, generatedAt: generatedAt, stocks: summaries))
         try store.save(BatchMeta(
             date: tradeDate, generatedAt: generatedAt, stockCount: summaries.count, valuedCount: valued,
-            detailCount: details.count, refreshedThisRun: refreshed, notes: notes
+            detailCount: summaries.count, refreshedThisRun: refreshed, notes: notes
         ))
-        log("完成：\(summaries.count) 檔，其中 \(valued) 檔有合理價；本次更新明細 \(refreshed) 檔")
+        log("完成：\(summaries.count) 檔，其中 \(valued) 檔有合理價；明細寫入 \(written) 檔；EPS 更新 \(refreshed) 檔")
     }
 
-    /// 沒有明細的先做（成交量大的優先），再依明細更新日期由舊到新；今天已更新的跳過。
-    func refreshQueue(quotes: [DailyQuote], details: [String: StockDetail], today: String) -> [DailyQuote] {
-        // 沒有明細、或明細是舊格式（缺殖利率歷史）的，都要優先回補。
-        func current(_ code: String) -> StockDetail? {
-            details[code].flatMap { $0.schemaVersion == StockDetail.currentSchemaVersion ? $0 : nil }
-        }
-        let missing = quotes.filter { current($0.code) == nil }.sorted { $0.volume > $1.volume }
-        let stale = quotes
-            .compactMap { quote in current(quote.code).map { (quote, $0.updatedAt) } }
-            .filter { $0.1 < today }
+    /// 只有內容變了才重寫明細檔，避免每天產生大量無意義的 commit。
+    func hasChanged(_ detail: StockDetail, from old: StockDetail?) -> Bool {
+        guard let old else { return true }
+        var comparable = detail
+        comparable.updatedAt = old.updatedAt
+        return comparable != old
+    }
+
+    /// EPS 更新順序：指定代號 → 從沒抓過的（成交量大的優先）→ 最久沒更新的。ETF 沒有 EPS。
+    func epsRefreshQueue(quotes: [DailyQuote], existing: [String: StockDetail], today: String) -> [DailyQuote] {
+        let stocks = quotes.filter { $0.kind == .stock }
+        let priority = config.priorityCodes.compactMap { code in stocks.first { $0.code == code } }
+        let never = stocks.filter { existing[$0.code]?.epsUpdatedAt == nil }.sorted { $0.volume > $1.volume }
+        let stale = stocks
+            .compactMap { quote in existing[quote.code]?.epsUpdatedAt.map { (quote, $0) } }
+            .filter { $0.1 < TaipeiDate.shift(today, days: -30) }
             .sorted { $0.1 < $1.1 }
             .map(\.0)
-        let priority = config.priorityCodes.compactMap { code in quotes.first { $0.code == code } }
-        let rest = (missing + stale).filter { !config.priorityCodes.contains($0.code) }
+        let rest = (never + stale).filter { !config.priorityCodes.contains($0.code) }
         return Array((priority + rest).prefix(max(0, config.maxRefresh)))
     }
 
-    func fetchDetail(_ quote: DailyQuote, client: FinMindClient, now: Date, today: String) async throws -> StockDetail {
-        let fiveYearsAgo = TaipeiDate.string(daysBefore: 5 * 365 + 1, from: now)
-        let threeYearsAgo = TaipeiDate.string(daysBefore: 3 * 365 + 1, from: now)
-        let elevenYearsAgo = "\(TaipeiDate.year(now) - 11)-01-01"
-
-        var ratios: [FinMindClient.RatioRow] = []
-        var statements: [FinMindClient.StatementRow] = []
-        var prices: [FinMindClient.PriceRow] = []
-        if quote.kind == .stock {
-            ratios = try await client.ratios(quote.code, since: fiveYearsAgo)
-            statements = try await client.statements(quote.code, since: threeYearsAgo)
-        } else {
-            // ETF 沒有本益比資料，用 5 年股價自行計算殖利率歷史，並偵測股票分割。
-            prices = try await client.prices(quote.code, since: fiveYearsAgo)
-        }
-        let dividends = try await client.dividends(quote.code, since: elevenYearsAgo)
-
-        return DetailBuilder.build(
-            code: quote.code, name: quote.name, kind: quote.kind, today: today,
-            ratios: ratios, statements: statements, dividends: dividends, prices: prices
-        )
-    }
-
     func summary(
-        for quote: DailyQuote, ratio: DailyRatio?, detail: StockDetail?, industry: String?, referenceYear: Int
+        for quote: DailyQuote, ratio: DailyRatio?, detail: StockDetail, industry: String?, referenceYear: Int
     ) -> StockSummary {
+        let per = ratio?.per.flatMap { $0 > 0 ? $0 : nil }
+        let pbr = ratio?.pbr.flatMap { $0 > 0 ? $0 : nil }
         var dividendYield = ratio?.dividendYield.flatMap { $0 > 0 ? $0 : nil }
-        if dividendYield == nil, let cash = detail?.cashDividendTTM {
+        if dividendYield == nil, let cash = detail.cashDividendTTM {
             dividendYield = roundTo(cash / quote.close * 100)
         }
-        let valuation = detail.flatMap {
-            ValuationEngine.evaluate(
-                kind: quote.kind, close: quote.close, pbrToday: ratio?.pbr, detail: $0, referenceYear: referenceYear
-            )?.rounded()
-        }
+        // 官方的每股現金股利：櫃買中心直接提供；證交所用殖利率 × 收盤價換算。
+        let dps = ratio?.dividendPerShare ?? ratio?.dividendYield.map { $0 * quote.close / 100 }
+        let valuation = ValuationEngine.evaluate(
+            kind: quote.kind, close: quote.close, perToday: per, pbrToday: pbr,
+            dividendPerShareToday: dps, detail: detail, referenceYear: referenceYear
+        )?.rounded()
+        let eps = per.map { quote.close / $0 } ?? ValuationEngine.ttmEPS(detail.quarterlyEPS)
+
         return StockSummary(
             code: quote.code,
             name: quote.name,
@@ -210,13 +243,13 @@ struct Runner {
             close: quote.close,
             change: roundTo(quote.change),
             volume: quote.volume,
-            per: ratio?.per.flatMap { $0 > 0 ? $0 : nil },
-            pbr: ratio?.pbr.flatMap { $0 > 0 ? $0 : nil },
+            per: per,
+            pbr: pbr,
             dividendYield: dividendYield,
-            epsTTM: detail.flatMap { ValuationEngine.ttmEPS($0.quarterlyEPS) }.map { roundTo($0) },
-            consecutiveDividendYears: detail.map { ValuationEngine.consecutiveDividendYears($0.dividends, referenceYear: referenceYear) },
+            epsTTM: quote.kind == .stock ? eps.map { roundTo($0) } : nil,
+            consecutiveDividendYears: ValuationEngine.consecutiveDividendYears(detail.dividends, referenceYear: referenceYear),
             valuation: valuation,
-            detailUpdatedAt: detail?.updatedAt
+            detailUpdatedAt: detail.updatedAt
         )
     }
 

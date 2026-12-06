@@ -9,7 +9,7 @@ import Foundation
 public struct ValuationParameters: Codable, Hashable, Sendable {
     /// 股利法的配息穩定度檢查：近幾個完整年度。
     public var dividendYears: Int
-    /// 本益比、本淨比、殖利率至少要有幾個交易日的歷史才計算。
+    /// 本益比、本淨比、殖利率至少要有幾個取樣點（每週一點）的歷史才計算。
     public var minRatioSamples: Int
     /// 本益比或殖利率的 75 百分位 ÷ 25 百分位超過這個值，代表倍數忽高忽低（景氣循環、獲利或配息不穩），不用該方法。
     public var maxPERSpread: Double
@@ -34,7 +34,7 @@ public struct ValuationParameters: Codable, Hashable, Sendable {
 
     public static let standard = ValuationParameters(
         dividendYears: 5,
-        minRatioSamples: 120,
+        minRatioSamples: 40,
         maxPERSpread: 2.5,
         dividendSpikeCap: 1.3,
         maxCurrentPER: 100,
@@ -137,12 +137,16 @@ public enum ValuationEngine {
     ///
     /// - Parameters:
     ///   - close: 收盤價。
+    ///   - perToday: 今日本益比，用來反推近 4 季 EPS（= 收盤價 ÷ 本益比）；沒有時改用明細裡的季 EPS。
     ///   - pbrToday: 今日本淨比，用來反推每股淨值（每股淨值 = 收盤價 ÷ 本淨比）。
+    ///   - dividendPerShareToday: 官方公布的最近股利年度每股現金股利；股票的股利法優先用它。
     ///   - referenceYear: 配息穩定度檢查的「今年」；檢查今年之前的完整年度。
     public static func evaluate(
         kind: SecurityKind,
         close: Double,
+        perToday: Double? = nil,
         pbrToday: Double?,
+        dividendPerShareToday: Double? = nil,
         detail: StockDetail,
         referenceYear: Int,
         params: ValuationParameters = .standard
@@ -151,8 +155,9 @@ public enum ValuationEngine {
         var results: [MethodResult] = []
 
         // 本益比法：EPS 太小或本益比忽高忽低時不用。
+        let eps = perToday.flatMap { $0 > 0 ? close / $0 : nil } ?? ttmEPS(detail.quarterlyEPS)
         if kind == .stock,
-           let eps = ttmEPS(detail.quarterlyEPS), eps > 0, close / eps <= params.maxCurrentPER,
+           let eps, eps > 0, close / eps <= params.maxCurrentPER,
            let stats = detail.perStats, stats.count >= params.minRatioSamples,
            stats.p25 > 0, stats.p75 / stats.p25 <= params.maxPERSpread {
             let multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)
@@ -163,8 +168,11 @@ public enum ValuationEngine {
         let eligibility = dividendEligibility(
             dividends: detail.dividends, kind: kind, referenceYear: referenceYear, years: params.dividendYears
         )
+        let recentCash = kind == .stock
+            ? (dividendPerShareToday.flatMap { $0 > 0 ? $0 : nil } ?? detail.cashDividendTTM)
+            : detail.cashDividendTTM
         if eligibility.eligible,
-           let ttm = detail.cashDividendTTM, ttm > 0,
+           let ttm = recentCash, ttm > 0,
            let yields = detail.yieldStats, yields.count >= params.minRatioSamples,
            yields.p25 > 0, yields.p75 / yields.p25 <= params.maxPERSpread {
             let basis = dividendBasis(ttm: ttm, dividends: detail.dividends, referenceYear: referenceYear, cap: params.dividendSpikeCap)

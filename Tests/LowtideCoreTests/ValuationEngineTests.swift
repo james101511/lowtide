@@ -159,6 +159,21 @@ final class ValuationEngineTests: XCTestCase {
         XCTAssertNil(ValuationEngine.evaluate(kind: .stock, close: 50, pbrToday: nil, detail: d, referenceYear: 2026))
     }
 
+    func testTodayPERImpliesEPS() throws {
+        // 收盤 120、今日本益比 12 → 近 4 季 EPS 10 → 本益比法 100 / 120 / 150（不需要季 EPS 明細）
+        let d = detail(perStats: stats(10, 12, 15))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 120, perToday: 12, pbrToday: nil, detail: d, referenceYear: 2026))
+        XCTAssertEqual(valuation.band.fair, 120, accuracy: 1e-9)
+    }
+
+    func testStockDividendUsesOfficialDividendPerShare() throws {
+        let d = detail(dividends: paid(2021...2025, cash: 2), cashTTM: 1, yieldStats: stats(2.5, 4, 5))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 50, pbrToday: nil, dividendPerShareToday: 2, detail: d, referenceYear: 2026
+        ))
+        XCTAssertEqual(valuation.band.fair, 50, accuracy: 1e-9)   // 2 ÷ 4%
+    }
+
     func testLossMakingStockSkipsPER() {
         let d = detail(eps: [-1, -1, 0.5, 0.2], perStats: stats(10, 12, 15))
         XCTAssertNil(ValuationEngine.evaluate(kind: .stock, close: 50, pbrToday: nil, detail: d, referenceYear: 2026))

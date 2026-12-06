@@ -20,8 +20,9 @@ App/
   Lowtide/          App 原始碼
 data/               每日批次產生的 JSON（請勿手動修改）
   stocks.json       全市場摘要：價格、本益比、殖利率、合理價
-  stocks/<代號>.json 單檔明細：季 EPS、年度股利、5 年本益比 / 本淨比分布
+  stocks/<代號>.json 單檔明細：季 EPS、年度股利、5 年本益比 / 本淨比 / 殖利率分布
   meta.json         資料日期與批次狀態
+  history/          官方全市場歷史（每週取樣的倍數、ETF 收盤價、除權息）
 .github/workflows/
   daily-data.yml    平日 17:30（台灣時間）執行每日批次並 commit 資料
   ci.yml            push 時跑測試
@@ -47,23 +48,29 @@ data/               每日批次產生的 JSON（請勿手動修改）
 
 ## 每日資料
 
-1. **官方資料**（每次 4 次呼叫）：證交所、櫃買中心 OpenAPI 的全市場收盤價、本益比、本淨比、殖利率。
-2. **明細**（FinMind）：每次最多更新 `MAX_REFRESH` 檔（預設 150）。還沒有明細的先做（成交量大的優先），其餘依更新日期輪流。每檔約 3 次呼叫（ETF 會多抓 5 年股價）。可用 `REFRESH_CODES=2330,0050` 指定優先更新的代號。
-3. 算出每檔合理價，寫出 `data/`。
+全部使用證交所、櫃買中心的**全市場**資料（一次呼叫就是全市場），不需要逐檔抓：
 
-### 第一次回補
+| 資料 | 來源 | 用途 |
+| --- | --- | --- |
+| 當日收盤價、本益比、本淨比、殖利率 | 證交所、櫃買中心 OpenAPI | 現價、今日倍數 |
+| 5 年本益比、本淨比、殖利率（每週取樣） | 證交所 `BWIBBU_d`、櫃買中心 `peQryDate` | 倍數的百分位 |
+| 5 年 ETF 收盤價（每週取樣） | 證交所 `MI_INDEX`、櫃買中心 `dailyQuotes` | ETF 殖利率歷史、偵測分割 |
+| 10 年除權息 | 證交所 `TWT49U`、櫃買中心 `exDailyQ` | 股利表、配息穩定度 |
+| 季 EPS | FinMind（每檔 1 次，慢慢補） | 只用於個股頁圖表，不影響估值 |
 
-全市場約 2,300 檔，第一次要分多次才能補齊：到 **Actions → Daily data → Run workflow**，可調整 `max_refresh`。額度不夠時批次會自動停下，已完成的部分會保留。
+歷史存在 `data/history/`。第一次執行會補齊約 260 週（約 1 小時，證交所需間隔幾秒避免被封鎖），之後每天只需幾分鐘。
 
-### FinMind token（建議）
+本益比法的 EPS 直接用「收盤價 ÷ 官方本益比」，股票的股利法用官方公布的每股現金股利，所以估值不依賴 FinMind。
 
-不填也能跑，但額度較低。到 [FinMind](https://finmindtrade.com/) 註冊取得 token 後，放到 repo 的 **Settings → Secrets and variables → Actions → New repository secret**，名稱 `FINMIND_TOKEN`。**不要把 token 寫進程式碼**。
+### FinMind token（選用）
+
+只影響 EPS 圖表補齊的速度。有 token 時放到 repo 的 **Settings → Secrets and variables → Actions**，名稱 `FINMIND_TOKEN`。**不要把 token 寫進程式碼**。
 
 ## 本機開發
 
 ```bash
 swift test                                  # 合理價公式測試
-MAX_REFRESH=20 swift run lowtide-batch      # 抓資料到 data/，更新 20 檔明細
+HISTORY_BUDGET=4 MAX_REFRESH=3 swift run lowtide-batch   # 抓 4 週歷史、3 檔 EPS 試跑
 ```
 
 App：用 Xcode 16 打開 `App/Lowtide.xcodeproj`，目標選 **My Mac** 直接執行。
@@ -81,6 +88,7 @@ App：用 Xcode 16 打開 `App/Lowtide.xcodeproj`，目標選 **My Mac** 直接�
 - **股票的分割、減資未調整**：ETF 會自動偵測分割；股票的近 12 個月股利若跨過分割或減資會失真（台股少見）。
 - 高配息 ETF（例如不動產、高股息）的配息可能含收益平準金或資本返還，股利法只比較它自己的殖利率歷史。
 - 股利依除權息日所在年份加總；季配、月配的 ETF 以每年合計。
+- 證交所的除權息資料沒有拆開「權息」（同時配股配息）的金額，股利表會把整筆列為現金股利；股票的股利法用官方每股股利，不受影響。
 - 只用收盤價，不做盤中即時報價。
 - 搜尋支援代號、中文名稱與產業，不支援英文名稱。
 

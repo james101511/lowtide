@@ -20,6 +20,8 @@ struct DailyRatio {
     var per: Double?
     var pbr: Double?
     var dividendYield: Double?
+    /// 每股現金股利（櫃買中心提供；證交所沒有）。
+    var dividendPerShare: Double?
 }
 
 enum OfficialSources {
@@ -74,7 +76,8 @@ enum OfficialSources {
         for row in try await tpex {
             guard let code = row["SecuritiesCompanyCode"] else { continue }
             ratios[code] = DailyRatio(
-                per: number(row["PriceEarningRatio"]), pbr: number(row["PriceBookRatio"]), dividendYield: number(row["YieldRatio"])
+                per: number(row["PriceEarningRatio"]), pbr: number(row["PriceBookRatio"]), dividendYield: number(row["YieldRatio"]),
+                dividendPerShare: number(row["DividendPerShare"]).flatMap { $0 > 0 ? $0 : nil }
             )
         }
         return ratios

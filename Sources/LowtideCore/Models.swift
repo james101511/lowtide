@@ -59,8 +59,8 @@ public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
     /// 公式中「基礎數字」的名稱。
     public var basisTitle: String {
         switch self {
-        case .per: return "近 4 季 EPS"
-        case .dividend: return "近 12 個月現金股利（上限為近 3 年平均 × 1.3）"
+        case .per: return "近 4 季 EPS（收盤價 ÷ 本益比）"
+        case .dividend: return "最近一年現金股利（上限為近 3 年平均 × 1.3）"
         case .pbr: return "每股淨值"
         }
     }
@@ -68,9 +68,9 @@ public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
     /// 公式中「倍數」的名稱。
     public var multipleTitle: String {
         switch self {
-        case .per: return "近 5 年本益比（25 / 50 / 75 百分位）"
+        case .per: return "近 5 年本益比（25 / 50 / 75 百分位，每週取樣）"
         case .dividend: return "倍數（100 ÷ 近 5 年殖利率 75 / 50 / 25 百分位）"
-        case .pbr: return "近 5 年本淨比（25 / 50 / 75 百分位）"
+        case .pbr: return "近 5 年本淨比（25 / 50 / 75 百分位，每週取樣）"
         }
     }
 }
@@ -313,17 +313,19 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var monthly: [MonthlyRatio]
     /// 例如股票分割已調整的說明。
     public var adjustmentNote: String?
+    /// EPS 最後更新日期（EPS 只用於顯示，逐檔慢慢補）。
+    public var epsUpdatedAt: String?
     /// 明細格式版本；舊版會在下次批次優先重新回補。
     public var schemaVersion: Int?
 
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
 
     public init(
         code: String, name: String, kind: SecurityKind, updatedAt: String,
         quarterlyEPS: [QuarterEPS], dividends: [DividendYear], cashDividendTTM: Double?,
         latestExDividendDate: String?, perStats: RatioStats?, pbrStats: RatioStats?,
         yieldStats: RatioStats? = nil, monthly: [MonthlyRatio], adjustmentNote: String? = nil,
-        schemaVersion: Int? = StockDetail.currentSchemaVersion
+        epsUpdatedAt: String? = nil, schemaVersion: Int? = StockDetail.currentSchemaVersion
     ) {
         self.code = code
         self.name = name
@@ -338,6 +340,7 @@ public struct StockDetail: Codable, Hashable, Sendable {
         self.yieldStats = yieldStats
         self.monthly = monthly
         self.adjustmentNote = adjustmentNote
+        self.epsUpdatedAt = epsUpdatedAt
         self.schemaVersion = schemaVersion
     }
 

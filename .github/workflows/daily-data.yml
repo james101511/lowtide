@@ -6,11 +6,14 @@ on:
     - cron: "30 9 * * 1-5"
   workflow_dispatch:
     inputs:
+      history_budget:
+        description: "本次最多查詢幾個歷史日期（400 足夠一次補齊 5 年）"
+        default: "400"
       max_refresh:
-        description: "本次最多更新幾檔明細（每檔約呼叫 FinMind 3 次）"
-        default: "150"
+        description: "本次最多更新幾檔 EPS（只用於圖表，每檔 1 次 FinMind 呼叫）"
+        default: "300"
       refresh_codes:
-        description: "優先更新的代號，逗號分隔（可留空）"
+        description: "優先更新 EPS 的代號，逗號分隔（可留空）"
         default: ""
 
 permissions:
@@ -24,7 +27,8 @@ jobs:
   batch:
     runs-on: ubuntu-latest
     container: swift:6.1-jammy
-    timeout-minutes: 60
+    # 第一次補齊 5 年歷史約需 1 小時；之後每天只需幾分鐘
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -37,7 +41,8 @@ jobs:
       - name: Run batch
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
-          MAX_REFRESH: ${{ github.event.inputs.max_refresh || '150' }}
+          HISTORY_BUDGET: ${{ github.event.inputs.history_budget || '400' }}
+          MAX_REFRESH: ${{ github.event.inputs.max_refresh || '300' }}
           REFRESH_CODES: ${{ github.event.inputs.refresh_codes || '' }}
         run: .build/release/lowtide-batch
 
