@@ -151,8 +151,8 @@ struct StockRow: View {
             }
             VStack(alignment: .trailing, spacing: 4) {
                 LabelBadge(label: stock.valuation?.label, compact: true)
-                if stock.valuation?.warning != nil {
-                    Label("獲利衰退", systemImage: "exclamationmark.triangle.fill")
+                if let warning = stock.valuation?.allWarnings.first {
+                    Label(warning.kind.title, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
                         .labelStyle(.titleAndIcon)

@@ -1,10 +1,12 @@
 import Foundation
+import LowtideCore
 
 /// `data/history/`：從官方全市場資料累積的歷史，避免每天重抓。
 ///
 /// - `ratios/<日期>.json`：該日全市場 `{代號: [本益比, 本淨比, 殖利率, 每股股利]}`（每週一個交易日）
 /// - `etf/<日期>.json`：該日 ETF 收盤價 `{代號: 收盤價}`
 /// - `dividends/<年>.json`：該年全市場除權息紀錄
+/// - `revenue/<年-月>.json`：該月全市場月營收 `{代號: [當月營收, 去年當月營收]}`（千元）
 /// - `non-trading.json`：已確認不是交易日的日期
 struct HistoryStore {
     var root: URL
@@ -12,6 +14,7 @@ struct HistoryStore {
     private var ratiosDirectory: URL { root.appendingPathComponent("ratios", isDirectory: true) }
     private var etfDirectory: URL { root.appendingPathComponent("etf", isDirectory: true) }
     private var dividendsDirectory: URL { root.appendingPathComponent("dividends", isDirectory: true) }
+    private var revenueDirectory: URL { root.appendingPathComponent("revenue", isDirectory: true) }
     private var nonTradingFile: URL { root.appendingPathComponent("non-trading.json") }
 
     // MARK: 讀
@@ -40,6 +43,18 @@ struct HistoryStore {
         read(dividendsDirectory.appendingPathComponent("\(year).json"))
     }
 
+    func revenueMonths() -> [String] {
+        files(in: revenueDirectory).sorted()
+    }
+
+    func revenue(month: String) -> [String: OfficialRevenue.Point] {
+        guard let raw: [String: [Double?]] = read(revenueDirectory.appendingPathComponent("\(month).json")) else { return [:] }
+        return raw.compactMapValues { values in
+            guard let revenue = values.first ?? nil else { return nil }
+            return OfficialRevenue.Point(revenue: revenue, lastYear: values.count > 1 ? values[1] : nil)
+        }
+    }
+
     func nonTradingDates() -> Set<String> {
         Set(read(nonTradingFile) ?? [String]())
     }
@@ -63,13 +78,17 @@ struct HistoryStore {
         try write(dividends.sorted { ($0.date, $0.code) < ($1.date, $1.code) }, to: dividendsDirectory.appendingPathComponent("\(year).json"))
     }
 
+    func save(revenue: [String: OfficialRevenue.Point], month: String) throws {
+        try write(revenue.mapValues { [$0.revenue, $0.lastYear] }, to: revenueDirectory.appendingPathComponent("\(month).json"))
+    }
+
     func save(nonTrading: Set<String>) throws {
         try write(nonTrading.sorted(), to: nonTradingFile)
     }
 
     /// 刪除早於 `cutoff` 的取樣，讓 repo 只保留 5 年多一點的歷史。
     func prune(before cutoff: String) {
-        for directory in [ratiosDirectory, etfDirectory] {
+        for directory in [ratiosDirectory, etfDirectory, revenueDirectory] {
             for name in files(in: directory) where name < cutoff {
                 try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(name).json"))
             }
@@ -157,6 +176,36 @@ struct HistoryUpdater {
             fetched += 1
         }
         return fetched
+    }
+
+    /// 月營收：最新一期每次重抓（公司陸續公布到 10 日）；往前 `months` 個月沒有檔案才從公開資訊觀測站補。
+    /// 回傳最新月份與本次補抓的月數。
+    func updateRevenue(months: Int) async throws -> (latest: String?, backfilled: Int) {
+        let latest = try await OfficialRevenue.latest()
+        for (month, points) in latest {
+            let merged = store.revenue(month: month).merging(points) { _, new in new }
+            try store.save(revenue: merged, month: month)
+        }
+        guard let newest = latest.keys.max() else { return (nil, 0) }
+
+        let have = Set(store.revenueMonths())
+        var backfilled = 0
+        for offset in 1...max(1, months) {
+            let month = ValuationEngine.shiftMonth(newest, by: -offset)
+            guard !have.contains(month) else { continue }
+            do {
+                async let sii = OfficialRevenue.month(month, market: .sii)
+                async let otc = OfficialRevenue.month(month, market: .otc)
+                let merged = (try await sii ?? [:]).merging(try await otc ?? [:]) { first, _ in first }
+                guard !merged.isEmpty else { continue }
+                try store.save(revenue: merged, month: month)
+                backfilled += 1
+            } catch {
+                // 公開資訊觀測站偶爾擋連線：這個月先跳過，下次批次再補。
+                log("  \(month) 月營收補抓失敗：\(error)")
+            }
+        }
+        return (newest, backfilled)
     }
 
     /// 從 `today` 所在週（或上一週）的週五往回。

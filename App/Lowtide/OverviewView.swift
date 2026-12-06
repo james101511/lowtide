@@ -64,7 +64,7 @@ struct OverviewView: View {
             StockListCard(stocks: Array(watchlist.recent.compactMap(store.stock).prefix(5)))
         }
 
-        SectionTitle("今日最低估", subtitle: "現價低於合理價最多，成交量 100 張以上，排除獲利衰退")
+        SectionTitle("今日最低估", subtitle: "現價低於合理價最多，成交量 100 張以上，排除有警示或低信心的估值")
         StockListCard(stocks: mostUndervalued, emptyText: "明細回補中，稍後會有更多估值")
 
         SectionTitle("高股息", subtitle: "殖利率最高，且連續配息 5 年以上")
@@ -98,7 +98,7 @@ struct OverviewView: View {
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.85))
                 if traps > 0 {
-                    Label("另有 \(traps) 檔看似便宜但獲利衰退，已排除", systemImage: "exclamationmark.triangle.fill")
+                    Label("另有 \(traps) 檔看似便宜但有警示或信心低，已排除", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.75))
                 }

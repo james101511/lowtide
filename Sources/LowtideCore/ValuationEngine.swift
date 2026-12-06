@@ -2,10 +2,11 @@ import Foundation
 
 /// 合理價公式的參數。
 ///
-/// 三種方法都是「基礎數字 × 這檔股票自己近 5 年的倍數分布（25 / 50 / 75 百分位）」：
+/// 每種方法都是「基礎數字 × 這檔股票自己近 5 年的倍數分布（25 / 50 / 75 百分位）」：
 /// - 本益比法：近 4 季 EPS × 本益比
-/// - 股利法：近 12 個月現金股利 × (100 ÷ 殖利率)；殖利率越高價格越便宜，所以便宜價用 75 百分位殖利率
-/// - 本淨比法：每股淨值 × 本淨比
+/// - 股利法：最近一年現金股利 × (100 ÷ 殖利率)；殖利率越高價格越便宜，所以便宜價用 75 百分位殖利率
+/// - 預估殖利率法：預估股利 × (100 ÷ 隔年殖利率)
+/// - 本淨比法：每股淨值 × 本淨比（ROE 下滑時打折）
 public struct ValuationParameters: Codable, Hashable, Sendable {
     /// 股利法的配息穩定度檢查：近幾個完整年度。
     public var dividendYears: Int
@@ -21,6 +22,21 @@ public struct ValuationParameters: Codable, Hashable, Sendable {
     public var maxMethodSpread: Double
     /// 目前 ROE 低於 5 年中位數的這個比例，視為獲利能力下滑（價值陷阱警示）。
     public var valueTrapROERatio: Double = 0.6
+    /// 本淨比法：近一年 ROE ÷ 5 年中位數 ROE 的下限。ROE 下滑時倍數跟著打折（最多打 5 折），上升時不加分。
+    public var minROEAdjustment: Double = 0.5
+    /// 預估殖利率法：近 3 個月營收年增率最多採計到這個範圍。
+    public var minForwardGrowth: Double = 0.7
+    public var maxForwardGrowth: Double = 1.3
+    /// 現價低於合理價超過這個比例，視為不合常理，需要查證。
+    public var maxPlausibleDiscount: Double = 0.5
+    /// 單季 EPS 占近 4 季合計超過這個比例，視為可能含一次性獲利。
+    public var oneOffEarningsShare: Double = 0.6
+    /// 近 3 個月營收 ÷ 去年同期低於這個值，視為營收衰退。
+    public var revenueDeclineRatio: Double = 0.85
+    /// 歷史少於這麼多週（3 年），信心標為低。
+    public var minConfidentSamples: Int = 156
+    /// 各方法合理價最高 ÷ 最低超過這個值，信心標為中。
+    public var moderateSpread: Double = 1.8
 
     public init(
         dividendYears: Int, minRatioSamples: Int, maxPERSpread: Double, dividendSpikeCap: Double,
@@ -112,52 +128,92 @@ public enum ValuationEngine {
     public struct ForwardDividend: Equatable, Sendable {
         /// 近 4 季 EPS
         public var trailingEPS: Double
-        /// 近 3 個月營收 ÷ 去年同期
+        /// 近 3 個月營收 ÷ 去年同期（原始值）
         public var revenueGrowth: Double
-        /// 預估 EPS = 近 4 季 EPS × 營收成長
+        /// 實際採計的營收成長（限制在 `minForwardGrowth`…`maxForwardGrowth`）
+        public var appliedGrowth: Double
+        /// 預估 EPS = 近 4 季 EPS × 採計的營收成長
         public var forwardEPS: Double
-        /// 配發率：今年配的現金股利 ÷ 去年 EPS（近幾年平均）
+        /// 配發率 = 最近一年現金股利 ÷ 近 4 季 EPS（最多 100%）
         public var payout: Double
         /// 預估股利 = 預估 EPS × 配發率
         public var dividend: Double
     }
 
-    /// 用「營收 → EPS → 配發率」推估明年可配的現金股利。資料不足時回傳 nil。
-    public static func forwardDividend(detail: StockDetail, referenceYear: Int) -> ForwardDividend? {
-        let quarters = Array(detail.quarterlyEPS.suffix(4))
-        guard quarters.count == 4 else { return nil }
-        let trailingEPS = quarters.reduce(0) { $0 + $1.eps }
-        guard trailingEPS > 0 else { return nil }
+    /// 用「營收 → EPS → 配發率」推估下一年度的現金股利。資料不足時回傳 nil。
+    ///
+    /// 配發率用最近一年：成長股的配息常常跟不上獲利（例如台積電每季小幅調高），
+    /// 用過去平均配發率去乘預估 EPS 會高估股利。
+    public static func forwardDividend(
+        trailingEPS: Double, latestDividend: Double, months: [MonthRevenue], params: ValuationParameters = .standard
+    ) -> ForwardDividend? {
+        guard trailingEPS > 0, latestDividend > 0, let growth = revenueGrowth(months) else { return nil }
+        let applied = Swift.min(Swift.max(growth, params.minForwardGrowth), params.maxForwardGrowth)
+        let payout = Swift.min(latestDividend / trailingEPS, 1.0)
+        let forwardEPS = trailingEPS * applied
+        return ForwardDividend(
+            trailingEPS: trailingEPS, revenueGrowth: growth, appliedGrowth: applied,
+            forwardEPS: forwardEPS, payout: payout, dividend: forwardEPS * payout
+        )
+    }
 
-        // 營收成長：近 3 個月 ÷ 去年同 3 個月（同月份比較，避開淡旺季）。
-        let months = detail.monthlyRevenue ?? []
+    /// 近 3 個月營收 ÷ 去年同 3 個月（同月份比較，避開淡旺季）。需要最新月份往前連續 3 個月與去年同期的資料。
+    public static func revenueGrowth(_ months: [MonthRevenue]) -> Double? {
         let byMonth = Dictionary(months.map { ($0.month, $0.revenue) }, uniquingKeysWith: { _, last in last })
-        let recent = months.suffix(3)
-        guard recent.count == 3 else { return nil }
+        guard let latest = months.map(\.month).max() else { return nil }
         var current = 0.0, previous = 0.0
-        for month in recent {
-            guard let year = Int(month.month.prefix(4)),
-                  let last = byMonth["\(year - 1)\(month.month.dropFirst(4))"], last > 0 else { return nil }
-            current += month.revenue
+        for offset in 0..<3 {
+            let month = shiftMonth(latest, by: -offset)
+            guard let now = byMonth[month], let last = byMonth[shiftMonth(month, by: -12)], last > 0 else { return nil }
+            current += now
             previous += last
         }
-        guard previous > 0 else { return nil }
-        let growth = Swift.min(Swift.max(current / previous, 0.5), 2.0)
+        return previous > 0 ? current / previous : nil
+    }
 
-        // 配發率：第 Y 年配的現金股利 ÷ 第 Y−1 年全年 EPS，取近幾年平均。
-        let cashByYear = Dictionary(detail.dividends.map { ($0.year, $0.cash) }, uniquingKeysWith: +)
-        let ratios = detail.annualEPS.compactMap { item -> Double? in
-            guard item.eps > 0, let cash = cashByYear[item.year + 1], cash > 0, item.year + 1 < referenceYear + 1 else { return nil }
-            return cash / item.eps
+    /// "2026-03" 往前 3 個月 → "2025-12"。
+    public static func shiftMonth(_ month: String, by offset: Int) -> String {
+        let parts = month.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 2 else { return month }
+        let total = parts[0] * 12 + (parts[1] - 1) + offset
+        let year = total / 12, value = total % 12 + 1
+        return "\(year)-\(value < 10 ? "0" : "")\(value)"
+    }
+
+    /// 只估值股票型 ETF：代號全是數字，或主動式（A 結尾）。
+    /// 債券（B、C、D）、槓桿（L）、反向（R）、期貨與商品（U、K）、平衡型（T）的價格由利率、期貨或槓桿決定，不估值。
+    public static func isValuedETF(code: String) -> Bool {
+        guard let last = code.last else { return false }
+        return last.isNumber || last == "A"
+    }
+
+    /// 景氣循環產業：獲利跟著景氣大起大落，低點時 ROE 本來就低，本淨比法不依 ROE 打折
+    /// （這類股票正是要在景氣低點、本淨比低的時候看）。
+    public static let cyclicalIndustries: Set<String> = [
+        "航運業", "鋼鐵工業", "塑膠工業", "水泥工業", "造紙工業", "玻璃陶瓷", "橡膠工業", "化學工業", "油電燃氣業",
+    ]
+
+    public static func isCyclical(_ industry: String?) -> Bool {
+        industry.map(cyclicalIndustries.contains) == true
+    }
+
+    /// 本淨比法的 ROE 調整：近一年 ROE（月底取樣的中位數）÷ 5 年中位數，限制在 `minROEAdjustment`…1。
+    /// 合理的本淨比由 ROE 決定；獲利能力變差，本淨比本來就該變低，不能拿過去的本淨比來比。
+    /// ROE 高於歷史不加分（可能只是景氣高點）。
+    public static func roeAdjustment(
+        detail: StockDetail, params: ValuationParameters = .standard
+    ) -> (factor: Double, recent: Double, median: Double)? {
+        guard let roe = detail.roeStats, roe.count >= params.minRatioSamples, roe.p50 > 0 else { return nil }
+        let recent = detail.monthly.suffix(12).compactMap { month -> Double? in
+            guard let pbr = month.pbr, pbr > 0 else { return nil }
+            // 有本淨比但沒有本益比：近 4 季虧損，ROE 視為 0。
+            guard let per = month.per, per > 0 else { return 0 }
+            return pbr / per * 100
         }
-        guard !ratios.isEmpty else { return nil }
-        let payout = Swift.min(ratios.reduce(0, +) / Double(ratios.count), 1.0)
-
-        let forwardEPS = trailingEPS * growth
-        return ForwardDividend(
-            trailingEPS: trailingEPS, revenueGrowth: growth, forwardEPS: forwardEPS,
-            payout: payout, dividend: forwardEPS * payout
-        )
+        guard recent.count >= 6 else { return nil }
+        let value = median(recent)
+        let factor = Swift.min(Swift.max(value / roe.p50, params.minROEAdjustment), 1)
+        return (factor, value, roe.p50)
     }
 
     /// 從去年往回數，連續有配現金股利的年數。
@@ -187,7 +243,7 @@ public enum ValuationEngine {
         "\((value * 100).rounded() / 100)%"
     }
 
-    /// 計算一檔股票或 ETF 的合理價。三種方法都無法計算時回傳 nil。
+    /// 計算一檔股票或 ETF 的合理價。所有方法都無法計算時回傳 nil。
     ///
     /// - Parameters:
     ///   - close: 收盤價。
@@ -207,6 +263,7 @@ public enum ValuationEngine {
         params: ValuationParameters = .standard
     ) -> Valuation? {
         guard close > 0 else { return nil }
+        if kind == .etf, !isValuedETF(code: detail.code) { return nil }
         var results: [MethodResult] = []
         // 大盤型 ETF（有成分股基準）只用本益比法：本淨比會被權值股獲利能力的結構變化扭曲，
         // 市值型 ETF 的殖利率本來就低，都不適合判斷貴或便宜。
@@ -229,11 +286,12 @@ public enum ValuationEngine {
         let recentCash = kind == .stock
             ? (dividendPerShareToday.flatMap { $0 > 0 ? $0 : nil } ?? detail.cashDividendTTM)
             : detail.cashDividendTTM
-        if !indexETF, eligibility.eligible,
-           let ttm = recentCash, ttm > 0,
+        let cashBasis = recentCash.flatMap { cash in
+            cash > 0 ? dividendBasis(ttm: cash, dividends: detail.dividends, referenceYear: referenceYear, cap: params.dividendSpikeCap) : nil
+        }
+        if !indexETF, eligibility.eligible, let basis = cashBasis,
            let yields = detail.yieldStats, yields.count >= params.minRatioSamples,
            yields.p25 > 0, yields.p75 / yields.p25 <= params.maxPERSpread {
-            let basis = dividendBasis(ttm: ttm, dividends: detail.dividends, referenceYear: referenceYear, cap: params.dividendSpikeCap)
             let multiples = ValuationBand(cheap: 100 / yields.p75, fair: 100 / yields.p50, expensive: 100 / yields.p25)
             let note = ["近 5 年殖利率 \(percentText(yields.p75)) / \(percentText(yields.p50)) / \(percentText(yields.p25))", basis.note, eligibility.note]
                 .compactMap { $0 }
@@ -241,67 +299,182 @@ public enum ValuationEngine {
             results.append(MethodResult(method: .dividend, basis: basis.value, multiples: multiples, band: multiples.scaled(by: basis.value), note: note))
         }
 
-        // 預估殖利率法：營收 → 預估 EPS → × 配發率 → 預估股利 ÷ 自己的殖利率歷史。
+        // 預估殖利率法：營收 → 預估 EPS → × 配發率 → 預估股利 ÷ 自己的「隔年殖利率」歷史。
+        // 分子是預估的下一年度股利，分母也要用「當時股價 ÷ 一年後實際公布的股利」，兩邊才對得上；
+        // 用一般殖利率（已配股利 ÷ 股價）會把成長多算一年。
         // 金融業的營收含投資損益、波動很大，不適合用營收推估 EPS。
         let isFinancial = industry?.contains("金融") == true
-        if kind == .stock, !isFinancial,
-           let forward = forwardDividend(detail: detail, referenceYear: referenceYear), forward.dividend > 0,
-           let yields = detail.yieldStats, yields.count >= params.minRatioSamples,
+        if kind == .stock, !isFinancial, eligibility.eligible, let eps, eps > 0, close / eps <= params.maxCurrentPER, let basis = cashBasis,
+           let forward = forwardDividend(trailingEPS: eps, latestDividend: basis.value, months: detail.monthlyRevenue ?? [], params: params),
+           forward.dividend > 0,
+           let yields = detail.forwardYieldStats, yields.count >= params.minRatioSamples,
            yields.p25 > 0, yields.p75 / yields.p25 <= params.maxPERSpread {
             let multiples = ValuationBand(cheap: 100 / yields.p75, fair: 100 / yields.p50, expensive: 100 / yields.p25)
-            let growthText = "\(((forward.revenueGrowth - 1) * 1000).rounded() / 10)%"
-            let note = "預估 EPS \((forward.forwardEPS * 100).rounded() / 100)（近 4 季 \((forward.trailingEPS * 100).rounded() / 100) × 近 3 個月營收年增 \(growthText)）"
-                + "；配發率 \((forward.payout * 1000).rounded() / 10)%"
+            let growth = signedPercent(forward.revenueGrowth - 1)
+            let growthText = forward.appliedGrowth == forward.revenueGrowth
+                ? "近 3 個月營收年增 \(growth)"
+                : "近 3 個月營收年增 \(growth)，最多採計 \(signedPercent(forward.appliedGrowth - 1))"
+            let note = "預估 EPS \(rounded(forward.forwardEPS))（近 4 季 \(rounded(forward.trailingEPS)) × \(growthText)）"
+                + "；配發率 \(percentText(forward.payout * 100))（最近一年股利 \(rounded(basis.value)) ÷ 近 4 季 EPS）"
+                + "；隔年殖利率 \(percentText(yields.p75)) / \(percentText(yields.p50)) / \(percentText(yields.p25))"
             results.append(MethodResult(
                 method: .forwardYield, basis: forward.dividend, multiples: multiples,
                 band: multiples.scaled(by: forward.dividend), note: note
             ))
         }
 
-        // 本淨比法。
+        // 本淨比法：ROE 下滑時倍數跟著打折（景氣循環產業除外）。
         if !indexETF, let pbr = pbrToday, pbr > 0,
            let stats = detail.pbrStats, stats.count >= params.minRatioSamples {
             let bookValue = close / pbr
-            let multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)
-            results.append(MethodResult(method: .pbr, basis: bookValue, multiples: multiples, band: multiples.scaled(by: bookValue)))
+            var multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)
+            var note: String?
+            if kind == .stock, !isCyclical(industry), let roe = roeAdjustment(detail: detail, params: params), roe.factor < 1 {
+                multiples = multiples.scaled(by: roe.factor)
+                note = "近一年 ROE 約 \(percentText(roe.recent))，低於 5 年中位數 \(percentText(roe.median))，本淨比倍數 × \(rounded(roe.factor))"
+            }
+            results.append(MethodResult(method: .pbr, basis: bookValue, multiples: multiples, band: multiples.scaled(by: bookValue), note: note))
         }
 
         guard !results.isEmpty else { return nil }
+        let votes = compositeVotes(results)
         let band = ValuationBand(
-            cheap: median(results.map(\.band.cheap)),
-            fair: median(results.map(\.band.fair)),
-            expensive: median(results.map(\.band.expensive))
+            cheap: median(votes.map(\.cheap)),
+            fair: median(votes.map(\.fair)),
+            expensive: median(votes.map(\.expensive))
         )
         guard band.fair > 0 else { return nil }
 
         let fairs = results.map(\.band.fair)
         let spread = (fairs.max() ?? 0) / Swift.max(fairs.min() ?? 1, .leastNonzeroMagnitude)
         let label = spread > params.maxMethodSpread ? .divergent : label(close: close, band: band)
+        let discount = (band.fair - close) / band.fair
+        let confidence = confidence(kind: kind, methods: results, spread: spread, indexETF: indexETF, detail: detail, params: params)
 
         return Valuation(
             methods: results,
             band: band,
             label: label,
-            discount: (band.fair - close) / band.fair,
+            discount: discount,
             spread: spread,
-            warning: valueTrapWarning(kind: kind, label: label, perToday: perToday, pbrToday: pbrToday, detail: detail, params: params)
+            warnings: warnings(
+                kind: kind, label: label, discount: discount, perToday: perToday, pbrToday: pbrToday,
+                detail: detail, params: params
+            ),
+            confidence: confidence.level,
+            confidenceNote: confidence.note
         )
     }
 
-    /// 看起來便宜的股票，如果獲利能力明顯變差（ROE 低於 5 年中位數的六成）或正在虧損，給出警示。
-    /// 長期走下坡的公司跟自己的歷史比永遠「便宜」，這就是價值陷阱。
-    public static func valueTrapWarning(
-        kind: SecurityKind, label: ValuationLabel, perToday: Double?, pbrToday: Double?,
-        detail: StockDetail, params: ValuationParameters = .standard
-    ) -> String? {
-        guard kind == .stock, label == .cheap || label == .fairLow else { return nil }
-        guard let per = perToday, per > 0 else {
-            return "近 4 季虧損，只靠淨值或股利估值，留意價值陷阱"
+    /// 綜合價位的「票」：股利法與預估殖利率法都以同一筆配息為基礎，兩者都有時合併成一票（平均），
+    /// 避免同一個數字在中位數裡算兩次。
+    public static func compositeVotes(_ results: [MethodResult]) -> [ValuationBand] {
+        guard let dividend = results.first(where: { $0.method == .dividend }),
+              let forward = results.first(where: { $0.method == .forwardYield }) else { return results.map(\.band) }
+        let merged = ValuationBand(
+            cheap: (dividend.band.cheap + forward.band.cheap) / 2,
+            fair: (dividend.band.fair + forward.band.fair) / 2,
+            expensive: (dividend.band.expensive + forward.band.expensive) / 2
+        )
+        return results.compactMap { result in
+            switch result.method {
+            case .dividend: return merged
+            case .forwardYield: return nil
+            default: return result.band
+            }
         }
-        guard let pbr = pbrToday, pbr > 0,
-              let roe = detail.roeStats, roe.count >= params.minRatioSamples, roe.p50 > 0 else { return nil }
-        let current = pbr / per * 100
-        guard current < roe.p50 * params.valueTrapROERatio else { return nil }
-        return "獲利能力下滑：ROE 約 \(percentText(current))，5 年中位數 \(percentText(roe.p50))，留意價值陷阱"
+    }
+
+    /// 看起來便宜（便宜或合理偏低）時，檢查便宜是不是假象。
+    ///
+    /// 用到的財報數字（近 4 季 EPS、上一季淨值、去年股利）都落後股價：股價因前景變差下跌時，
+    /// 各方法會一起說便宜，直到財報追上來。所以另外看虧損、一次性獲利、ROE 與月營收。
+    public static func warnings(
+        kind: SecurityKind, label: ValuationLabel, discount: Double, perToday: Double?, pbrToday: Double?,
+        detail: StockDetail, params: ValuationParameters = .standard
+    ) -> [ValuationWarning] {
+        guard label == .cheap || label == .fairLow else { return [] }
+        var result: [ValuationWarning] = []
+
+        if kind == .stock {
+            if let per = perToday, per > 0 {
+                let quarters = Array(detail.quarterlyEPS.suffix(4))
+                if quarters.count == 4 {
+                    let recent = quarters[2].eps + quarters[3].eps
+                    if recent < 0 {
+                        result.append(ValuationWarning(.recentLoss, "最近兩季合計 EPS \(rounded(recent)) 元，近 4 季 EPS 高估了目前的獲利"))
+                    }
+                    let total = quarters.reduce(0) { $0 + $1.eps }
+                    if total > 0, let top = quarters.max(by: { $0.eps < $1.eps }), top.eps > total * params.oneOffEarningsShare {
+                        result.append(ValuationWarning(
+                            .oneOffEarnings,
+                            "\(top.period) 單季 EPS \(rounded(top.eps)) 元，占近 4 季的 \(percentText(top.eps / total * 100))，可能含一次性收益（或營收認列集中），本益比偏低不代表便宜"
+                        ))
+                    }
+                }
+                if let pbr = pbrToday, pbr > 0,
+                   let roe = detail.roeStats, roe.count >= params.minRatioSamples, roe.p50 > 0 {
+                    let current = pbr / per * 100
+                    if current < roe.p50 * params.valueTrapROERatio {
+                        result.append(ValuationWarning(.valueTrap, "獲利能力下滑：ROE 約 \(percentText(current))，5 年中位數 \(percentText(roe.p50))，留意價值陷阱"))
+                    }
+                }
+            } else {
+                result.append(ValuationWarning(.loss, "近 4 季虧損，只靠淨值或股利估值，留意價值陷阱"))
+            }
+            if let growth = revenueGrowth(detail.monthlyRevenue ?? []), growth < params.revenueDeclineRatio {
+                result.append(ValuationWarning(
+                    .revenueDecline,
+                    "近 3 個月營收比去年同期少 \(percentText((1 - growth) * 100))，財報數字還沒完全反映，便宜可能是假象"
+                ))
+            }
+        }
+
+        if discount > params.maxPlausibleDiscount {
+            result.append(ValuationWarning(
+                .needsReview,
+                "現價比合理價低 \(percentText(discount * 100))，差距大到不合常理：常見原因是基本面劇變，或減資、大額配發後淨值還沒更新，請先查證"
+            ))
+        }
+        return result
+    }
+
+    /// 估值信心：歷史太短或只能用本淨比法為低；只用一種方法、ETF 只看配息、或各方法差距偏大為中。
+    public static func confidence(
+        kind: SecurityKind, methods: [MethodResult], spread: Double, indexETF: Bool,
+        detail: StockDetail, params: ValuationParameters = .standard
+    ) -> (level: ValuationConfidence, note: String?) {
+        let weeks = methods.compactMap { result -> Int? in
+            switch result.method {
+            case .per: return detail.perStats?.count
+            case .dividend: return detail.yieldStats?.count
+            case .forwardYield: return detail.forwardYieldStats?.count
+            case .pbr: return detail.pbrStats?.count
+            }
+        }.max() ?? 0
+        if weeks < params.minConfidentSamples {
+            return (.low, "歷史只有 \(weeks) 週（未滿 3 年），倍數分布可能偏向上市初期")
+        }
+        if kind == .stock, methods.map(\.method) == [.pbr] {
+            return (.low, "只能用本淨比法（本益比忽高忽低、配息不穩定或虧損），本淨比無法反映獲利變化")
+        }
+        if kind == .etf, !indexETF {
+            return (.medium, "ETF 只用自己的配息殖利率估值：配息可能含收益平準金，配息政策也會調整，僅供參考")
+        }
+        if methods.count == 1, !indexETF {
+            return (.medium, "只用 1 種方法")
+        }
+        if spread > params.moderateSpread {
+            return (.medium, "各方法合理價相差 \(rounded(spread)) 倍")
+        }
+        return (.high, nil)
+    }
+
+    static func rounded(_ value: Double) -> Double {
+        (value * 100).rounded() / 100
+    }
+
+    static func signedPercent(_ ratio: Double) -> String {
+        (ratio >= 0 ? "+" : "") + percentText(ratio * 100)
     }
 }

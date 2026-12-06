@@ -7,8 +7,9 @@ import LowtideCore
 /// 2. 補齊 5 年歷史：每週取一個交易日的全市場本益比、本淨比、殖利率與 ETF 收盤價，
 ///    存到 `data/history/`。第一次約 260 週，之後每週只多 1 週。
 /// 3. 除權息：每年一次呼叫，今年與去年每次重抓。
-/// 4. 季 EPS、季營收、月營收（個股頁圖表與預估殖利率法）：從 FinMind 每次更新最多 `MAX_REFRESH` 檔，每檔 2 次呼叫。
-/// 5. 用歷史組出每一檔的明細與合理價，寫出 `stocks.json`、`meta.json`、`stocks/<代號>.json`。
+/// 4. 月營收：證交所、櫃買中心的全市場月營收（最新一期每次重抓；過去月份從公開資訊觀測站補，一次就是全市場）。
+/// 5. 季 EPS、季營收（個股頁圖表與一次性獲利、近期虧損的檢查）：從 FinMind 每次更新最多 `MAX_REFRESH` 檔，每檔 1 次呼叫。
+/// 6. 用歷史組出每一檔的明細與合理價，寫出 `stocks.json`、`meta.json`、`stocks/<代號>.json`。
 ///
 /// 環境變數：
 /// - `DATA_DIR`：輸出資料夾，預設 `data`
@@ -70,6 +71,8 @@ struct Runner {
     /// 官方資料少於這個數量就視為異常，不覆蓋舊資料。
     static let minimumQuotes = 1500
     static let historyYears = 5
+    /// 月營收保留幾個月的檔案（加上每個檔案裡的「去年當月」，共約 27 個月）。
+    static let revenueMonths = 14
 
     func run() async throws {
         let now = Date()
@@ -107,6 +110,15 @@ struct Runner {
             notes.append("除權息資料更新中斷：\(error)")
             log("⚠️ 除權息資料更新中斷：\(error)")
         }
+
+        do {
+            let revenue = try await updater.updateRevenue(months: Self.revenueMonths)
+            log("月營收最新 \(revenue.latest ?? "—")，補抓 \(revenue.backfilled) 個月")
+        } catch {
+            notes.append("月營收更新中斷：\(error)")
+            log("⚠️ 月營收更新中斷：\(error)")
+        }
+        let revenueHistory = history.revenueMonths().suffix(Self.revenueMonths + 1).map { (month: $0, points: history.revenue(month: $0)) }
 
         let dates = history.ratioDates().filter { $0 >= cutoff }
         var ratioHistory: [String: [(date: String, point: OfficialHistory.RatioPoint)]] = [:]
@@ -168,18 +180,17 @@ struct Runner {
             notes.append("產業別沿用上次資料：\(error)")
         }
 
-        // 4. EPS（顯示用）
+        // 5. 季 EPS
         let existing = store.loadDetails()
-        var eps: [String: (quarters: [QuarterEPS], updatedAt: String?, months: [MonthRevenue]?)] = existing.mapValues {
-            ($0.quarterlyEPS, $0.epsUpdatedAt, $0.monthlyRevenue)
+        var eps: [String: (quarters: [QuarterEPS], updatedAt: String?)] = existing.mapValues {
+            ($0.quarterlyEPS, $0.epsUpdatedAt)
         }
         let epsQueue = epsRefreshQueue(quotes: quotes, existing: existing, today: today)
         var refreshed = 0
         for quote in epsQueue {
             do {
                 let rows = try await finMind.statements(quote.code, since: TaipeiDate.string(daysBefore: 3 * 365 + 1, from: now))
-                let months = try await finMind.monthRevenue(quote.code, since: TaipeiDate.string(daysBefore: 26 * 31, from: now))
-                eps[quote.code] = (DetailBuilder.quarterlyEPS(rows), today, DetailBuilder.monthlyRevenue(months))
+                eps[quote.code] = (DetailBuilder.quarterlyEPS(rows), today)
                 refreshed += 1
                 if refreshed % 50 == 0 { log("  EPS 已更新 \(refreshed) / \(epsQueue.count)") }
             } catch FinMindError.quota(let message) {
@@ -192,7 +203,7 @@ struct Runner {
         }
         log("EPS 更新 \(refreshed) 檔")
 
-        // 5. 明細與摘要
+        // 6. 明細與摘要
         var written = 0
         var summaries: [StockSummary] = []
         for quote in quotes {
@@ -205,7 +216,7 @@ struct Runner {
                 dividends: dividendHistory[quote.code] ?? [],
                 quarterlyEPS: eps[quote.code]?.quarters ?? [],
                 epsUpdatedAt: eps[quote.code]?.updatedAt,
-                monthlyRevenue: eps[quote.code]?.months,
+                monthlyRevenue: quote.kind == .stock ? DetailBuilder.monthlyRevenue(code: quote.code, history: revenueHistory) : nil,
                 benchmark: benchmarkHistory
             )
             if hasChanged(detail, from: existing[quote.code]) {
@@ -245,12 +256,11 @@ struct Runner {
     func epsRefreshQueue(quotes: [DailyQuote], existing: [String: StockDetail], today: String) -> [DailyQuote] {
         let stocks = quotes.filter { $0.kind == .stock }
         let priority = config.priorityCodes.compactMap { code in stocks.first { $0.code == code } }
-        // 沒抓過、或還沒有營收資料（預估殖利率法需要）的優先。
         let never = stocks
-            .filter { existing[$0.code]?.epsUpdatedAt == nil || existing[$0.code]?.monthlyRevenue == nil }
+            .filter { existing[$0.code]?.epsUpdatedAt == nil }
             .sorted { $0.volume > $1.volume }
         let stale = stocks
-            .compactMap { quote in existing[quote.code].flatMap { $0.monthlyRevenue == nil ? nil : $0.epsUpdatedAt }.map { (quote, $0) } }
+            .compactMap { quote in existing[quote.code]?.epsUpdatedAt.map { (quote, $0) } }
             .filter { $0.1 < TaipeiDate.shift(today, days: -30) }
             .sorted { $0.1 < $1.1 }
             .map(\.0)

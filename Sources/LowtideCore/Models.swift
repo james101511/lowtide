@@ -72,8 +72,9 @@ public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
     public var multipleTitle: String {
         switch self {
         case .per: return "近 5 年本益比（25 / 50 / 75 百分位，每週取樣）"
-        case .dividend, .forwardYield: return "倍數（100 ÷ 近 5 年殖利率 75 / 50 / 25 百分位）"
-        case .pbr: return "近 5 年本淨比（25 / 50 / 75 百分位，每週取樣）"
+        case .dividend: return "倍數（100 ÷ 近 5 年殖利率 75 / 50 / 25 百分位）"
+        case .forwardYield: return "倍數（100 ÷ 近 5 年「隔年殖利率」75 / 50 / 25 百分位）"
+        case .pbr: return "近 5 年本淨比（25 / 50 / 75 百分位；ROE 下滑時打折）"
         }
     }
 }
@@ -117,6 +118,59 @@ public enum ValuationLabel: String, Codable, Sendable, CaseIterable {
     public static let zones: [ValuationLabel] = [.cheap, .fairLow, .fairHigh, .expensive]
 }
 
+/// 估值警示：看起來便宜，但便宜可能是假象。
+public struct ValuationWarning: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Sendable, CaseIterable {
+        /// 近 4 季虧損
+        case loss
+        /// 近 4 季賺錢，但最近兩季合計虧損
+        case recentLoss
+        /// 單季獲利占近 4 季大半，可能含一次性收益
+        case oneOffEarnings
+        /// ROE 明顯低於 5 年中位數
+        case valueTrap
+        /// 近 3 個月營收明顯衰退
+        case revenueDecline
+        /// 折價大到不合常理：基本面劇變或資料落差
+        case needsReview
+
+        /// 列表上的短標籤。
+        public var title: String {
+            switch self {
+            case .loss: return "虧損"
+            case .recentLoss: return "近期虧損"
+            case .oneOffEarnings: return "一次性獲利"
+            case .valueTrap: return "獲利衰退"
+            case .revenueDecline: return "營收衰退"
+            case .needsReview: return "需查證"
+            }
+        }
+    }
+
+    public var kind: Kind
+    public var message: String
+
+    public init(_ kind: Kind, _ message: String) {
+        self.kind = kind
+        self.message = message
+    }
+}
+
+/// 估值信心：方法數量、歷史長短、各方法是否一致。
+public enum ValuationConfidence: String, Codable, Sendable, CaseIterable {
+    case high
+    case medium
+    case low
+
+    public var title: String {
+        switch self {
+        case .high: return "高"
+        case .medium: return "中"
+        case .low: return "低"
+        }
+    }
+}
+
 /// 綜合估值：各方法價位的中位數。
 public struct Valuation: Codable, Hashable, Sendable {
     public var methods: [MethodResult]
@@ -126,23 +180,31 @@ public struct Valuation: Codable, Hashable, Sendable {
     public var discount: Double
     /// 各方法合理價的最高 ÷ 最低；只有一種方法時為 1。
     public var spread: Double?
-    /// 價值陷阱警示：看起來便宜，但獲利能力明顯下滑或正在虧損。
-    public var warning: String?
+    /// 看起來便宜時的警示（虧損、一次性獲利、獲利或營收衰退、折價不合常理）；沒有時為 nil。
+    public var warnings: [ValuationWarning]?
+    public var confidence: ValuationConfidence?
+    /// 信心不是「高」的原因。
+    public var confidenceNote: String?
 
     public init(
         methods: [MethodResult], band: ValuationBand, label: ValuationLabel, discount: Double,
-        spread: Double? = nil, warning: String? = nil
+        spread: Double? = nil, warnings: [ValuationWarning]? = nil,
+        confidence: ValuationConfidence? = nil, confidenceNote: String? = nil
     ) {
         self.methods = methods
         self.band = band
         self.label = label
         self.discount = discount
         self.spread = spread
-        self.warning = warning
+        self.warnings = warnings.flatMap { $0.isEmpty ? nil : $0 }
+        self.confidence = confidence
+        self.confidenceNote = confidenceNote
     }
 
-    /// 結論明確、而且沒有價值陷阱警示：才列入「低於合理價」的排行。
-    public var isReliable: Bool { isConclusive && warning == nil }
+    public var allWarnings: [ValuationWarning] { warnings ?? [] }
+
+    /// 結論明確、沒有警示、信心不是低：才列入「低於合理價」的排行。
+    public var isReliable: Bool { isConclusive && allWarnings.isEmpty && confidence != .low }
 
     /// 估值分歧時不給結論，也不列入「低於合理價」的排行與篩選。
     public var isConclusive: Bool { label != .divergent }
@@ -340,6 +402,8 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var yieldStats: RatioStats?
     /// 近 5 年 ROE（%，= 本淨比 ÷ 本益比）的分布，用來判斷獲利能力是否下滑。
     public var roeStats: RatioStats?
+    /// 「隔年殖利率」（%）的分布：一年後公布的每股股利 ÷ 當時股價。預估殖利率法用。
+    public var forwardYieldStats: RatioStats?
     /// ETF 的本益比、本淨比用哪一組成分股估算（例如「台灣 50 成分股」）。
     public var benchmark: String?
     public var monthly: [MonthlyRatio]
@@ -347,18 +411,18 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var adjustmentNote: String?
     /// EPS 最後更新日期（EPS 只用於顯示，逐檔慢慢補）。
     public var epsUpdatedAt: String?
-    /// 近 24 個月營收，由舊到新（預估殖利率法用）。
+    /// 近 27 個月營收（元），由舊到新；官方全市場月營收。
     public var monthlyRevenue: [MonthRevenue]?
     /// 明細格式版本；舊版會在下次批次優先重新回補。
     public var schemaVersion: Int?
 
-    public static let currentSchemaVersion = 4
+    public static let currentSchemaVersion = 5
 
     public init(
         code: String, name: String, kind: SecurityKind, updatedAt: String,
         quarterlyEPS: [QuarterEPS], dividends: [DividendYear], cashDividendTTM: Double?,
         latestExDividendDate: String?, perStats: RatioStats?, pbrStats: RatioStats?,
-        yieldStats: RatioStats? = nil, roeStats: RatioStats? = nil, benchmark: String? = nil,
+        yieldStats: RatioStats? = nil, roeStats: RatioStats? = nil, forwardYieldStats: RatioStats? = nil, benchmark: String? = nil,
         monthly: [MonthlyRatio], adjustmentNote: String? = nil,
         epsUpdatedAt: String? = nil, monthlyRevenue: [MonthRevenue]? = nil,
         schemaVersion: Int? = StockDetail.currentSchemaVersion
@@ -375,6 +439,7 @@ public struct StockDetail: Codable, Hashable, Sendable {
         self.pbrStats = pbrStats
         self.yieldStats = yieldStats
         self.roeStats = roeStats
+        self.forwardYieldStats = forwardYieldStats
         self.benchmark = benchmark
         self.monthly = monthly
         self.adjustmentNote = adjustmentNote

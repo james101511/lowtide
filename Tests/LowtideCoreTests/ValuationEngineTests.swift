@@ -200,7 +200,8 @@ final class ValuationEngineTests: XCTestCase {
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 100, perToday: 20, pbrToday: 2.5, detail: d, referenceYear: 2026))
         XCTAssertEqual(valuation.methods.map(\.method), [.per])
         XCTAssertEqual(valuation.band.fair, 90, accuracy: 1e-9)
-        XCTAssertNil(valuation.warning)
+        XCTAssertTrue(valuation.allWarnings.isEmpty)
+        XCTAssertEqual(valuation.confidence, .high)
     }
 
     func testValueTrapWarningWhenROEFalls() throws {
@@ -209,7 +210,7 @@ final class ValuationEngineTests: XCTestCase {
         d.roeStats = stats(8, 12, 15)
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 50, perToday: 25, pbrToday: 0.5, detail: d, referenceYear: 2026))
         XCTAssertEqual(valuation.label, .cheap)
-        XCTAssertNotNil(valuation.warning)
+        XCTAssertTrue(valuation.allWarnings.contains { $0.kind == .valueTrap })
         XCTAssertFalse(valuation.isReliable)
     }
 
@@ -218,51 +219,244 @@ final class ValuationEngineTests: XCTestCase {
         d.roeStats = stats(8, 12, 15)
         // ROE = 0.7 ÷ 6 ≈ 11.7%，接近中位數
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 50, perToday: 6, pbrToday: 0.7, detail: d, referenceYear: 2026))
-        XCTAssertNil(valuation.warning)
-        XCTAssertTrue(valuation.isReliable)
+        XCTAssertTrue(valuation.allWarnings.isEmpty)
+        // 只能用本淨比法：信心低，不列入排行。
+        XCTAssertEqual(valuation.confidence, .low)
+        XCTAssertFalse(valuation.isReliable)
     }
 
     func testLossMakingCheapStockGetsWarning() throws {
         let d = detail(pbrStats: stats(0.8, 1.2, 1.6))
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 50, perToday: nil, pbrToday: 0.5, detail: d, referenceYear: 2026))
-        XCTAssertNotNil(valuation.warning)
+        XCTAssertTrue(valuation.allWarnings.contains { $0.kind == .loss })
+    }
+
+    /// 近 3 個月營收比去年同期多 `growth`（2025 每月 10，2026-01～03 每月 10 × growth）。
+    private func months(growth: Double) -> [MonthRevenue] {
+        (1...12).map { MonthRevenue(month: String(format: "2025-%02d", $0), revenue: 10) }
+            + (1...3).map { MonthRevenue(month: String(format: "2026-%02d", $0), revenue: 10 * growth) }
     }
 
     func testForwardDividendFromRevenueEPSAndPayout() throws {
-        // 2025 全年 EPS 4（每季 1），2026 已配 3 元 → 配發率 75%
-        // 近 4 季 EPS 4；近 3 個月營收比去年同期多 20% → 預估 EPS 4.8 → 預估股利 3.6
-        let quarters = ["2025Q1", "2025Q2", "2025Q3", "2025Q4"].map { QuarterEPS(period: $0, eps: 1, revenue: 100) }
-        let months = (1...12).map { MonthRevenue(month: String(format: "2025-%02d", $0), revenue: 10) }
-            + (1...3).map { MonthRevenue(month: String(format: "2026-%02d", $0), revenue: 12) }
-        let d = StockDetail(
-            code: "2618", name: "測試", kind: .stock, updatedAt: "", quarterlyEPS: quarters,
-            dividends: [DividendYear(year: 2026, cash: 3, stock: 0, payments: 1)], cashDividendTTM: 3,
-            latestExDividendDate: nil, perStats: nil, pbrStats: nil, yieldStats: stats(4, 6, 8), monthly: [],
-            monthlyRevenue: months
-        )
-        let forward = try XCTUnwrap(ValuationEngine.forwardDividend(detail: d, referenceYear: 2026))
+        // 近 4 季 EPS 4、最近一年股利 3 → 配發率 75%
+        // 近 3 個月營收年增 20% → 預估 EPS 4.8 → 預估股利 3.6
+        let forward = try XCTUnwrap(ValuationEngine.forwardDividend(trailingEPS: 4, latestDividend: 3, months: months(growth: 1.2)))
         XCTAssertEqual(forward.revenueGrowth, 1.2, accuracy: 1e-9)
         XCTAssertEqual(forward.forwardEPS, 4.8, accuracy: 1e-9)
         XCTAssertEqual(forward.payout, 0.75, accuracy: 1e-9)
         XCTAssertEqual(forward.dividend, 3.6, accuracy: 1e-9)
+    }
 
-        // 價位 = 3.6 ÷ 殖利率 8% / 6% / 4% = 45 / 60 / 90
-        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 55, pbrToday: nil, detail: d, referenceYear: 2026))
+    func testForwardGrowthIsCapped() throws {
+        // 營收年增 56%：最多採計 30%
+        let forward = try XCTUnwrap(ValuationEngine.forwardDividend(trailingEPS: 100, latestDividend: 20, months: months(growth: 1.56)))
+        XCTAssertEqual(forward.revenueGrowth, 1.56, accuracy: 1e-9)
+        XCTAssertEqual(forward.appliedGrowth, 1.3, accuracy: 1e-9)
+        XCTAssertEqual(forward.forwardEPS, 130, accuracy: 1e-9)
+        // 配發率用最近一年（20 ÷ 100），預估股利 26
+        XCTAssertEqual(forward.dividend, 26, accuracy: 1e-9)
+    }
+
+    func testForwardYieldMethodUsesForwardYieldHistory() throws {
+        // 收盤 55、今日本益比 13.75 → 近 4 季 EPS 4；最近一年股利 3；營收年增 20% → 預估股利 3.6
+        // 隔年殖利率 8% / 6% / 4% → 45 / 60 / 90；一般殖利率不用在這個方法。
+        var d = detail(dividends: paid(2021...2025, cash: 3), cashTTM: 3, yieldStats: stats(5, 7, 9))
+        d.forwardYieldStats = stats(4, 6, 8)
+        d.monthlyRevenue = months(growth: 1.2)
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 55, perToday: 13.75, pbrToday: nil, dividendPerShareToday: 3, detail: d, referenceYear: 2026
+        ))
         let result = try XCTUnwrap(valuation.result(for: .forwardYield))
+        XCTAssertEqual(result.basis, 3.6, accuracy: 1e-9)
         XCTAssertEqual(result.band.cheap, 45, accuracy: 1e-9)
         XCTAssertEqual(result.band.fair, 60, accuracy: 1e-9)
         XCTAssertEqual(result.band.expensive, 90, accuracy: 1e-9)
     }
 
-    func testForwardDividendNeedsLastYearRevenue() {
-        let quarters = ["2025Q1", "2025Q2", "2025Q3", "2025Q4"].map { QuarterEPS(period: $0, eps: 1) }
-        let d = StockDetail(
-            code: "1", name: "x", kind: .stock, updatedAt: "", quarterlyEPS: quarters,
-            dividends: [DividendYear(year: 2026, cash: 3, stock: 0, payments: 1)], cashDividendTTM: 3,
-            latestExDividendDate: nil, perStats: nil, pbrStats: nil, monthly: [],
-            monthlyRevenue: [MonthRevenue(month: "2026-01", revenue: 1), MonthRevenue(month: "2026-02", revenue: 1), MonthRevenue(month: "2026-03", revenue: 1)]
+    func testDividendAndForwardYieldCountAsOneVote() throws {
+        // 本益比法 100、股利法 160、預估殖利率法 180、本淨比法 80
+        // → 股利類合併成 170 一票 → 中位數（80、100、170）= 100，不是四個數的中位數 130。
+        let band = { (fair: Double) in ValuationBand(cheap: fair * 0.8, fair: fair, expensive: fair * 1.2) }
+        let results = [
+            MethodResult(method: .per, basis: 1, multiples: band(1), band: band(100)),
+            MethodResult(method: .dividend, basis: 1, multiples: band(1), band: band(160)),
+            MethodResult(method: .forwardYield, basis: 1, multiples: band(1), band: band(180)),
+            MethodResult(method: .pbr, basis: 1, multiples: band(1), band: band(80)),
+        ]
+        let votes = ValuationEngine.compositeVotes(results)
+        XCTAssertEqual(votes.map(\.fair), [100, 170, 80])
+        XCTAssertEqual(ValuationEngine.compositeVotes(Array(results.prefix(2))).count, 2)
+    }
+
+    func testForwardYieldSkipsTinyEPS() throws {
+        // 本益比 500：EPS 幾乎是 0，配發率被壓到 100%、預估股利趨近 0，不計算。
+        var d = detail(dividends: paid(2021...2025, cash: 1), cashTTM: 1, yieldStats: stats(5, 7, 9))
+        d.forwardYieldStats = stats(4, 6, 8)
+        d.monthlyRevenue = months(growth: 1)
+        let valuation = ValuationEngine.evaluate(
+            kind: .stock, close: 20, perToday: 500, pbrToday: nil, dividendPerShareToday: 1, detail: d, referenceYear: 2026
         )
-        XCTAssertNil(ValuationEngine.forwardDividend(detail: d, referenceYear: 2026))
+        XCTAssertNil(valuation?.result(for: .forwardYield))
+    }
+
+    func testForwardYieldSkipsFinancials() throws {
+        var d = detail(dividends: paid(2021...2025, cash: 3), cashTTM: 3, yieldStats: stats(5, 7, 9))
+        d.forwardYieldStats = stats(4, 6, 8)
+        d.monthlyRevenue = months(growth: 1.2)
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 55, perToday: 13.75, pbrToday: nil, dividendPerShareToday: 3, detail: d,
+            referenceYear: 2026, industry: "金融保險業"
+        ))
+        XCTAssertNil(valuation.result(for: .forwardYield))
+    }
+
+    func testRevenueGrowthNeedsThreeMonthsAndLastYear() {
+        XCTAssertEqual(ValuationEngine.revenueGrowth(months(growth: 0.8)) ?? 0, 0.8, accuracy: 1e-9)
+        // 沒有去年同期
+        let noLastYear = [MonthRevenue(month: "2026-01", revenue: 1), MonthRevenue(month: "2026-02", revenue: 1), MonthRevenue(month: "2026-03", revenue: 1)]
+        XCTAssertNil(ValuationEngine.revenueGrowth(noLastYear))
+        // 最新月份往前少一個月
+        let gap = months(growth: 1).filter { $0.month != "2026-02" }
+        XCTAssertNil(ValuationEngine.revenueGrowth(gap))
+    }
+
+    func testShiftMonth() {
+        XCTAssertEqual(ValuationEngine.shiftMonth("2026-03", by: -3), "2025-12")
+        XCTAssertEqual(ValuationEngine.shiftMonth("2026-10", by: -12), "2025-10")
+        XCTAssertEqual(ValuationEngine.shiftMonth("2025-12", by: 1), "2026-01")
+    }
+
+    // MARK: 本淨比法的 ROE 調整
+
+    private func monthlyROE(per: Double, pbr: Double) -> [MonthlyRatio] {
+        (1...12).map { MonthlyRatio(month: String(format: "2026-%02d", $0), per: per, pbr: pbr) }
+    }
+
+    func testPBRMultiplesShrinkWhenROEFalls() throws {
+        // 5 年 ROE 中位數 10%，近一年 ROE = 1.4 ÷ 20 = 7% → 本淨比倍數 × 0.7
+        var d = detail(pbrStats: stats(1, 1.5, 2))
+        d.roeStats = stats(8, 10, 12)
+        d.monthly = monthlyROE(per: 20, pbr: 1.4)
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 100, perToday: 20, pbrToday: 1.25, detail: d, referenceYear: 2026))
+        let pbr = try XCTUnwrap(valuation.result(for: .pbr))
+        XCTAssertEqual(pbr.multiples.fair, 1.05, accuracy: 1e-9)
+        XCTAssertEqual(pbr.band.fair, 84, accuracy: 1e-9)   // 淨值 80 × 1.05
+        XCTAssertNotNil(pbr.note)
+    }
+
+    func testCyclicalIndustryPBRIsNotAdjusted() throws {
+        var d = detail(pbrStats: stats(1, 1.5, 2))
+        d.roeStats = stats(8, 10, 12)
+        d.monthly = monthlyROE(per: 20, pbr: 1.4)
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 100, perToday: 20, pbrToday: 1.25, detail: d, referenceYear: 2026, industry: "航運業"
+        ))
+        XCTAssertEqual(try XCTUnwrap(valuation.result(for: .pbr)).multiples.fair, 1.5, accuracy: 1e-9)
+    }
+
+    func testPBRAdjustmentHasFloorAndNoBonus() throws {
+        var d = detail(pbrStats: stats(1, 1.5, 2))
+        d.roeStats = stats(8, 10, 12)
+        // 近一年虧損（沒有本益比）→ ROE 0 → 最多打 5 折
+        d.monthly = (1...12).map { MonthlyRatio(month: String(format: "2026-%02d", $0), per: nil, pbr: 1) }
+        XCTAssertEqual(ValuationEngine.roeAdjustment(detail: d)?.factor ?? 0, 0.5, accuracy: 1e-9)
+        // ROE 20% 高於中位數 → 不加分
+        d.monthly = monthlyROE(per: 10, pbr: 2)
+        XCTAssertEqual(ValuationEngine.roeAdjustment(detail: d)?.factor ?? 0, 1, accuracy: 1e-9)
+    }
+
+    // MARK: 警示與信心
+
+    private func quarters(_ eps: [Double]) -> [QuarterEPS] {
+        eps.enumerated().map { QuarterEPS(period: "2026Q\($0.offset + 1)", eps: $0.element) }
+    }
+
+    /// 本益比法與股利法都便宜的股票（本益比 10、殖利率 5%）。
+    private func cheapStock() -> StockDetail {
+        detail(dividends: paid(2021...2025, cash: 4), cashTTM: 4, perStats: stats(12, 14, 16), yieldStats: stats(3, 3.5, 4))
+    }
+
+    func testCheapStockWithoutIssuesIsReliable() throws {
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: cheapStock(), referenceYear: 2026
+        ))
+        XCTAssertEqual(valuation.label, .cheap)
+        XCTAssertTrue(valuation.allWarnings.isEmpty)
+        XCTAssertEqual(valuation.confidence, .high)
+        XCTAssertTrue(valuation.isReliable)
+    }
+
+    func testOneOffEarningsWarning() throws {
+        var d = cheapStock()
+        d.quarterlyEPS = quarters([0.3, 0.3, 0.4, 7])
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertEqual(valuation.allWarnings.map(\.kind), [.oneOffEarnings])
+        XCTAssertFalse(valuation.isReliable)
+    }
+
+    func testRecentLossWarning() throws {
+        var d = cheapStock()
+        d.quarterlyEPS = quarters([5, 5, -0.5, -1.5])
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertTrue(valuation.allWarnings.contains { $0.kind == .recentLoss })
+    }
+
+    func testRevenueDeclineWarning() throws {
+        var d = cheapStock()
+        d.monthlyRevenue = months(growth: 0.7)
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertEqual(valuation.allWarnings.map(\.kind), [.revenueDecline])
+    }
+
+    func testExtremeDiscountNeedsReview() throws {
+        // 合理價約 112，現價 50 → 低 55%
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 50, perToday: 6.25, pbrToday: nil, dividendPerShareToday: 4, detail: cheapStock(), referenceYear: 2026
+        ))
+        XCTAssertTrue(valuation.allWarnings.contains { $0.kind == .needsReview })
+        XCTAssertFalse(valuation.isReliable)
+    }
+
+    func testExpensiveStockHasNoWarnings() throws {
+        var d = cheapStock()
+        d.quarterlyEPS = quarters([0.3, 0.3, 0.4, 7])
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 150, perToday: 20, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertEqual(valuation.label, .expensive)
+        XCTAssertTrue(valuation.allWarnings.isEmpty)
+    }
+
+    func testShortHistoryIsLowConfidence() throws {
+        let d = detail(dividends: paid(2021...2025, cash: 4), cashTTM: 4, perStats: stats(12, 14, 16, count: 100), yieldStats: stats(3, 3.5, 4, count: 100))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertEqual(valuation.confidence, .low)
+        XCTAssertFalse(valuation.isReliable)
+    }
+
+    func testDividendOnlyETFIsMediumConfidence() throws {
+        let d = detail(kind: .etf, dividends: paid(2021...2025, cash: 2), cashTTM: 2, yieldStats: stats(2.5, 4, 5))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 45, pbrToday: nil, detail: d, referenceYear: 2026))
+        XCTAssertEqual(valuation.confidence, .medium)
+        XCTAssertTrue(valuation.isReliable)
+    }
+
+    func testBondAndLeveragedETFsAreNotValued() {
+        for code in ["00679B", "00631L", "00632R", "00635U", "00687C", "00980D"] {
+            var d = detail(kind: .etf, dividends: paid(2021...2025, cash: 2), cashTTM: 2, yieldStats: stats(2.5, 4, 5))
+            d.code = code
+            XCTAssertNil(ValuationEngine.evaluate(kind: .etf, close: 45, pbrToday: nil, detail: d, referenceYear: 2026), code)
+        }
+        XCTAssertTrue(ValuationEngine.isValuedETF(code: "0056"))
+        XCTAssertTrue(ValuationEngine.isValuedETF(code: "00400A"))
     }
 
     func testAnnualEPSNeedsFullYear() {

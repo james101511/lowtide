@@ -113,28 +113,39 @@ struct StockDetailView: View {
                          : "現價比合理價高 \(Format.percent(-valuation.discount))")
                     Spacer()
                     Text(confidenceText(valuation))
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
                 .font(.subheadline)
                 .foregroundStyle(valuation.label.color)
-                if let warning = valuation.warning {
-                    Label(warning, systemImage: "exclamationmark.triangle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(.orange)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                if !valuation.allWarnings.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(valuation.allWarnings, id: \.self) { warning in
+                            Label {
+                                Text("\(Text(warning.kind.title).bold())：\(warning.message)")
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                            }
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                if stock.kind == .etf, let detail {
-                    Text(detail.benchmark.map { "大盤型 ETF 只用本益比法，以\($0)的市值加權本益比估算。" } ?? "這檔 ETF 只用股利法估值。")
+                if let note = valuation.confidenceNote {
+                    Label(note, systemImage: "gauge.with.dots.needle.33percent")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if stock.kind == .etf, let benchmark = detail?.benchmark {
+                    Text("大盤型 ETF 只用本益比法，以\(benchmark)的市值加權本益比估算。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Text(stock.detailUpdatedAt == nil
-                     ? "明細尚未回補，暫時無法估值。"
-                     : "資料不足，無法估值（例如虧損、配息不穩定或上市時間太短）。")
+                Text(noValuationText(stock))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -143,8 +154,18 @@ struct StockDetailView: View {
     }
 
     private func confidenceText(_ valuation: Valuation) -> String {
-        guard valuation.methods.count > 1, let spread = valuation.spread else { return "只用 1 種方法" }
-        return "\(valuation.methods.count) 種方法 · 差距 \(Format.number(spread, digits: 1)) 倍"
+        let methods = "\(valuation.methods.count) 種方法"
+        guard let confidence = valuation.confidence else { return methods }
+        return "\(methods) · 信心\(confidence.title)"
+    }
+
+    private func noValuationText(_ stock: StockSummary) -> String {
+        if stock.kind == .etf, !ValuationEngine.isValuedETF(code: stock.code) {
+            return "債券、槓桿、反向、期貨與平衡型 ETF 的價格由利率、期貨或槓桿決定，不估值。"
+        }
+        return stock.detailUpdatedAt == nil
+            ? "明細尚未回補，暫時無法估值。"
+            : "資料不足，無法估值（例如虧損、配息不穩定或上市時間太短）。"
     }
 
     private func metrics(_ stock: StockSummary) -> some View {
@@ -305,7 +326,7 @@ struct StockDetailView: View {
                 MethodRow(method: method, result: stock.valuation?.result(for: method), detail: detail, price: stock.close)
                 if index < methods.count - 1 { Divider() }
             }
-            Text("綜合合理價 = 各方法便宜 / 合理 / 昂貴價的中位數；各方法合理價相差超過 2.5 倍時標為「估值分歧」。")
+            Text("綜合合理價 = 各方法便宜 / 合理 / 昂貴價的中位數（股利法與預估殖利率法都看配息，合併成一票）；各方法合理價相差超過 2.5 倍時標為「估值分歧」。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.top, 8)
@@ -394,7 +415,7 @@ private struct MethodRow: View {
         switch method {
         case .per: return "近 4 季 EPS 小於等於 0 或太小（本益比超過 100）、本益比歷史波動太大（景氣循環股）或不足，不計算。"
         case .dividend: return "近 5 年有 2 年以上沒配息、近 12 個月沒配息，或殖利率歷史不足（ETF：尚無完整年度配息），不計算。"
-        case .forwardYield: return "需要近 4 季 EPS、去年同期月營收與配息紀錄；EPS 與營收會由每日批次陸續補上，虧損或沒配息則不計算。"
+        case .forwardYield: return "需要近 4 季 EPS、近 3 個月與去年同期的月營收、穩定配息與 4 年以上的隔年殖利率歷史；金融業、虧損或 EPS 太小（本益比超過 100）不計算。"
         case .pbr: return "缺少本淨比或歷史不足，不計算。"
         }
     }

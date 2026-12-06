@@ -30,8 +30,8 @@ struct ScreenerCriteria: Equatable {
     var maxPER: Double = 0
     var maxPBR: Double = 0
     var minConsecutiveYears: Int = 0
-    /// 排除看似便宜但獲利衰退的股票（價值陷阱）。
-    var excludeValueTraps = true
+    /// 只看可靠的估值：排除有警示（虧損、獲利或營收衰退、一次性獲利、折價不合常理）或信心低的。
+    var onlyReliable = true
     var sort: Sort = .discount
 
     static let highYield = ScreenerCriteria(scope: .all, minYield: 5, minConsecutiveYears: 5, sort: .yield)
@@ -47,7 +47,7 @@ struct ScreenerCriteria: Equatable {
         }
         if value != .any {
             guard let valuation = stock.valuation, valuation.isConclusive else { return false }
-            if excludeValueTraps, valuation.warning != nil { return false }
+            if onlyReliable, !valuation.isReliable { return false }
             let band = valuation.band
             switch value {
             case .any: break
@@ -182,10 +182,10 @@ struct ScreenerView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            Toggle(isOn: $criteria.excludeValueTraps) {
+            Toggle(isOn: $criteria.onlyReliable) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("排除價值陷阱").font(.subheadline)
-                    Text("看似便宜但 ROE 明顯下滑或虧損的股票").font(.caption).foregroundStyle(.secondary)
+                    Text("只看可靠估值").font(.subheadline)
+                    Text("排除有警示（虧損、獲利或營收衰退、一次性獲利、需查證）或信心低的股票").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .tint(Theme.accent)

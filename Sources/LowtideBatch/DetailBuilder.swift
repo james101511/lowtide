@@ -77,6 +77,7 @@ enum DetailBuilder {
         var pbrStats: RatioStats?
         var yieldStats: RatioStats?
         var roeStats: RatioStats?
+        var forwardYieldStats: RatioStats?
         var monthly: [MonthlyRatio] = []
 
         if kind == .stock {
@@ -93,6 +94,8 @@ enum DetailBuilder {
                 },
                 from: from, to: to
             )
+            let forward = forwardYields(ratioSeries)
+            forwardYieldStats = ValuationEngine.stats(forward.map(\.yield), from: forward.first?.date ?? from, to: forward.last?.date ?? to)
             monthly = monthlyRatios(ratioSeries)
         } else {
             let series = trailingYields(prices: etfSeries, events: events, splits: splits)
@@ -123,6 +126,7 @@ enum DetailBuilder {
             pbrStats: pbrStats.map(rounded),
             yieldStats: yieldStats.map(rounded),
             roeStats: roeStats.map(rounded),
+            forwardYieldStats: forwardYieldStats.map(rounded),
             benchmark: benchmark?.name,
             monthly: monthly,
             adjustmentNote: note,
@@ -237,14 +241,37 @@ enum DetailBuilder {
             .map { $0 }
     }
 
-    /// FinMind 月營收 → 近 24 個月，由舊到新。
-    static func monthlyRevenue(_ rows: [FinMindClient.MonthRevenueRow]) -> [MonthRevenue] {
+    /// 官方月營收（千元）→ 這一檔的月營收（元），由舊到新，保留近 27 個月。
+    /// 每個月份檔同時有「當月」與「去年當月」，所以 15 個月的檔案就有 27 個月的營收；兩者都有時以當月公布的為準。
+    static func monthlyRevenue(code: String, history: [(month: String, points: [String: OfficialRevenue.Point])]) -> [MonthRevenue]? {
         var byMonth: [String: Double] = [:]
-        for row in rows {
-            guard let year = row.revenue_year, let month = row.revenue_month, let revenue = row.revenue, revenue > 0 else { continue }
-            byMonth["\(year)-\(month < 10 ? "0" : "")\(month)"] = revenue
+        for (month, points) in history {
+            guard let point = points[code], let lastYear = point.lastYear, lastYear > 0 else { continue }
+            let previous = ValuationEngine.shiftMonth(month, by: -12)
+            if byMonth[previous] == nil { byMonth[previous] = lastYear * 1000 }
         }
-        return byMonth.map { MonthRevenue(month: $0.key, revenue: $0.value) }.sorted { $0.month < $1.month }.suffix(24).map { $0 }
+        for (month, points) in history {
+            guard let point = points[code], point.revenue > 0 else { continue }
+            byMonth[month] = point.revenue * 1000
+        }
+        guard !byMonth.isEmpty else { return nil }
+        return byMonth.map { MonthRevenue(month: $0.key, revenue: $0.value) }.sorted { $0.month < $1.month }.suffix(27).map { $0 }
+    }
+
+    /// 每個取樣日的「隔年殖利率」（%）：約一年後官方公布的每股股利 ÷ 當天收盤價。
+    /// 預估殖利率法的分子是預估的下一年度股利，倍數也要用同樣定義的殖利率。最近一年的取樣還不知道答案，不納入。
+    static func forwardYields(_ series: [(date: String, point: OfficialHistory.RatioPoint)]) -> [(date: String, yield: Double)] {
+        var result: [(date: String, yield: Double)] = []
+        var later = 0
+        for item in series {
+            let target = TaipeiDate.shift(item.date, days: 364)
+            while later < series.count, series[later].date < target { later += 1 }
+            guard later < series.count, series[later].date <= TaipeiDate.shift(item.date, days: 378),
+                  let close = item.point.impliedClose, close > 0,
+                  let dps = series[later].point.dps, dps > 0 else { continue }
+            result.append((item.date, dps / close * 100))
+        }
+        return result
     }
 
     /// 每月最後一個取樣的本益比與本淨比。
@@ -285,7 +312,9 @@ extension Valuation {
             label: label,
             discount: roundTo(discount, 4),
             spread: spread.map { roundTo($0) },
-            warning: warning
+            warnings: warnings,
+            confidence: confidence,
+            confidenceNote: confidenceNote
         )
     }
 }
