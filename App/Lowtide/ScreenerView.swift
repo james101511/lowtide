@@ -179,7 +179,7 @@ struct ScreenerView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
                 FilterChip(title: "估值", selection: $criteria.value, active: criteria.value != .any,
                            options: ScreenerCriteria.ValueFilter.allCases.map { ($0.rawValue, $0) })
                 FilterChip(title: "殖利率至少", selection: $criteria.minYield, active: criteria.minYield > 0,
@@ -204,11 +204,10 @@ private struct FilterChip<Value: Hashable>: View {
     var options: [(String, Value)]
 
     var body: some View {
-        HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.subheadline)
+                .font(.caption)
                 .foregroundStyle(active ? Theme.accent : .secondary)
-            Spacer(minLength: 4)
             Picker(title, selection: $selection) {
                 ForEach(options.indices, id: \.self) { index in
                     Text(options[index].0).tag(options[index].1)
@@ -218,11 +217,13 @@ private struct FilterChip<Value: Hashable>: View {
             .pickerStyle(.menu)
             .fixedSize()
             .tint(active ? Theme.accent : .primary)
+            #if os(iOS)
+            .padding(.leading, -12)
+            #endif
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 6)
-        .padding(.vertical, 6)
-        .frame(minHeight: 40)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .background(active ? Theme.accent.opacity(0.10) : Theme.subtleFill,
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
