@@ -1,11 +1,11 @@
 {
   "date" : "2026-12-04",
   "detailCount" : 140,
-  "generatedAt" : "2026-12-06T08:28:24Z",
+  "generatedAt" : "2026-12-06T08:52:50Z",
   "notes" : [
-    "FinMind 額度用完，本次只更新 125 檔明細"
+
   ],
-  "refreshedThisRun" : 125,
+  "refreshedThisRun" : 0,
   "stockCount" : 2314,
-  "valuedCount" : 109
+  "valuedCount" : 97
 }

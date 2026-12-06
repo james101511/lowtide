@@ -6,20 +6,28 @@ final class ValuationEngineTests: XCTestCase {
         kind: SecurityKind = .stock,
         eps: [Double] = [],
         dividends: [DividendYear] = [],
+        cashTTM: Double? = nil,
         perStats: RatioStats? = nil,
-        pbrStats: RatioStats? = nil
+        pbrStats: RatioStats? = nil,
+        yieldStats: RatioStats? = nil
     ) -> StockDetail {
         StockDetail(
             code: "1234", name: "測試", kind: kind, updatedAt: "2026-12-01",
             quarterlyEPS: eps.enumerated().map { QuarterEPS(period: "2025Q\($0.offset % 4 + 1)", eps: $0.element) },
-            dividends: dividends, cashDividendTTM: nil, latestExDividendDate: nil,
-            perStats: perStats, pbrStats: pbrStats, monthly: []
+            dividends: dividends, cashDividendTTM: cashTTM, latestExDividendDate: nil,
+            perStats: perStats, pbrStats: pbrStats, yieldStats: yieldStats, monthly: []
         )
     }
 
     private func stats(_ p25: Double, _ p50: Double, _ p75: Double, count: Int = 1000) -> RatioStats {
         RatioStats(p25: p25, p50: p50, p75: p75, min: p25 / 2, max: p75 * 2, count: count, from: "2021-12-01", to: "2026-12-01")
     }
+
+    private func paid(_ years: ClosedRange<Int>, cash: Double = 5) -> [DividendYear] {
+        years.map { DividendYear(year: $0, cash: cash, stock: 0, payments: 1) }
+    }
+
+    // MARK: 基本工具
 
     func testPercentileInterpolates() {
         XCTAssertEqual(ValuationEngine.percentile([1, 2, 3, 4, 5], 0.5), 3)
@@ -40,43 +48,86 @@ final class ValuationEngineTests: XCTestCase {
         XCTAssertEqual(ValuationEngine.ttmEPS(quarters), 14)
     }
 
+    func testConsecutiveDividendYears() {
+        let years = [2019, 2021, 2022, 2023, 2024, 2025].map { DividendYear(year: $0, cash: 1, stock: 0, payments: 1) }
+        XCTAssertEqual(ValuationEngine.consecutiveDividendYears(years, referenceYear: 2026), 5)
+    }
+
+    func testLabels() {
+        let band = ValuationBand(cheap: 80, fair: 100, expensive: 130)
+        XCTAssertEqual(ValuationEngine.label(close: 80, band: band), .cheap)
+        XCTAssertEqual(ValuationEngine.label(close: 95, band: band), .fairLow)
+        XCTAssertEqual(ValuationEngine.label(close: 120, band: band), .fairHigh)
+        XCTAssertEqual(ValuationEngine.label(close: 131, band: band), .expensive)
+    }
+
+    // MARK: 配息穩定度
+
     func testStockDividendAllowsOneMissingYear() {
-        let paid = [2021, 2022, 2023, 2025].map { DividendYear(year: $0, cash: 2, stock: 0, payments: 1) }
-        let basis = ValuationEngine.dividendBasis(dividends: paid, kind: .stock, referenceYear: 2026, years: 5)
-        XCTAssertEqual(basis?.average, 8.0 / 5)
-        XCTAssertNil(basis?.note)
+        let years = [2021, 2022, 2023, 2025].map { DividendYear(year: $0, cash: 2, stock: 0, payments: 1) }
+        XCTAssertTrue(ValuationEngine.dividendEligibility(dividends: years, kind: .stock, referenceYear: 2026, years: 5).eligible)
     }
 
     func testStockDividendSkipsTwoMissingYears() {
-        let paid = [2021, 2023, 2025].map { DividendYear(year: $0, cash: 2, stock: 0, payments: 1) }
-        XCTAssertNil(ValuationEngine.dividendBasis(dividends: paid, kind: .stock, referenceYear: 2026, years: 5))
+        let years = [2021, 2023, 2025].map { DividendYear(year: $0, cash: 2, stock: 0, payments: 1) }
+        XCTAssertFalse(ValuationEngine.dividendEligibility(dividends: years, kind: .stock, referenceYear: 2026, years: 5).eligible)
     }
 
-    func testYoungETFUsesActualYears() {
-        let paid = [2024, 2025].map { DividendYear(year: $0, cash: 3, stock: 0, payments: 4) }
-        let basis = ValuationEngine.dividendBasis(dividends: paid, kind: .etf, referenceYear: 2026, years: 5)
-        XCTAssertEqual(basis?.average, 3)
-        XCTAssertEqual(basis?.yearsUsed, 2)
-        XCTAssertNotNil(basis?.note)
+    func testYoungETFIsEligibleWithNote() {
+        let result = ValuationEngine.dividendEligibility(dividends: paid(2024...2025), kind: .etf, referenceYear: 2026, years: 5)
+        XCTAssertTrue(result.eligible)
+        XCTAssertNotNil(result.note)
     }
 
-    func testCurrentYearDividendIsIgnored() {
-        let paid = [DividendYear(year: 2026, cash: 5, stock: 0, payments: 1)]
-        XCTAssertNil(ValuationEngine.dividendBasis(dividends: paid, kind: .etf, referenceYear: 2026, years: 5))
+    func testETFWithOnlyCurrentYearDividendIsNotEligible() {
+        let result = ValuationEngine.dividendEligibility(dividends: paid(2026...2026), kind: .etf, referenceYear: 2026, years: 5)
+        XCTAssertFalse(result.eligible)
     }
 
-    func testConsecutiveDividendYears() {
-        let paid = [2019, 2021, 2022, 2023, 2024, 2025].map { DividendYear(year: $0, cash: 1, stock: 0, payments: 1) }
-        XCTAssertEqual(ValuationEngine.consecutiveDividendYears(paid, referenceYear: 2026), 5)
+    // MARK: 估值
+
+    func testDividendMethodUsesOwnYieldHistory() throws {
+        // 近 12 個月配 2 元；殖利率歷史 75 / 50 / 25 百分位 = 5% / 4% / 2.5%
+        // → 便宜 40、合理 50、昂貴 80
+        let d = detail(kind: .etf, dividends: paid(2021...2025, cash: 2), cashTTM: 2, yieldStats: stats(2.5, 4, 5))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 45, pbrToday: nil, detail: d, referenceYear: 2026))
+        let dividend = try XCTUnwrap(valuation.result(for: .dividend))
+        XCTAssertEqual(dividend.band.cheap, 40, accuracy: 1e-9)
+        XCTAssertEqual(dividend.band.fair, 50, accuracy: 1e-9)
+        XCTAssertEqual(dividend.band.expensive, 80, accuracy: 1e-9)
+        XCTAssertEqual(valuation.label, .fairLow)
+    }
+
+    func testLowYieldGrowthStockIsNotPunishedByDividendMethod() throws {
+        // 殖利率長年只有 1% 的成長股：現價 1000、近 12 個月配 10 元 → 合理價約 1000，不會被固定倍數壓成 200。
+        let d = detail(dividends: paid(2021...2025, cash: 8), cashTTM: 10, yieldStats: stats(0.8, 1, 1.3))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 1000, pbrToday: nil, detail: d, referenceYear: 2026))
+        XCTAssertEqual(valuation.band.fair, 1000, accuracy: 1e-9)
+    }
+
+    func testDividendSpikeIsCapped() {
+        // 過去 3 年每年配 2 元，近 12 個月暴增到 4 元 → 以 2 × 1.3 = 2.6 計算
+        let basis = ValuationEngine.dividendBasis(ttm: 4, dividends: paid(2023...2025, cash: 2), referenceYear: 2026, cap: 1.3)
+        XCTAssertEqual(basis.value, 2.6, accuracy: 1e-9)
+        XCTAssertNotNil(basis.note)
+        let normal = ValuationEngine.dividendBasis(ttm: 2.4, dividends: paid(2023...2025, cash: 2), referenceYear: 2026, cap: 1.3)
+        XCTAssertEqual(normal.value, 2.4)
+        XCTAssertNil(normal.note)
+    }
+
+    func testErraticDividendSkipsDividendMethod() {
+        // 殖利率 75 / 25 百分位差 8 倍（配息忽多忽少）→ 不用股利法
+        let d = detail(kind: .etf, dividends: paid(2021...2025, cash: 2), cashTTM: 2, yieldStats: stats(0.5, 2, 4))
+        XCTAssertNil(ValuationEngine.evaluate(kind: .etf, close: 30, pbrToday: nil, detail: d, referenceYear: 2026))
     }
 
     func testCompositeIsMedianOfThreeMethods() throws {
-        let dividends = (2021...2025).map { DividendYear(year: $0, cash: 5, stock: 0, payments: 1) }
         let d = detail(
-            eps: [2.5, 2.5, 2.5, 2.5],                 // TTM 10
-            dividends: dividends,                       // 平均 5 → 80 / 100 / 160
-            perStats: stats(10, 12, 15),                // 100 / 120 / 150
-            pbrStats: stats(1, 1.5, 2)                  // 淨值 100 / 1.25 = 80 → 80 / 120 / 160
+            eps: [2.5, 2.5, 2.5, 2.5],                  // TTM 10 → 本益比法 100 / 120 / 150
+            dividends: paid(2021...2025), cashTTM: 5,   // 殖利率 6.25% / 5% / 3.125% → 80 / 100 / 160
+            perStats: stats(10, 12, 15),
+            pbrStats: stats(1, 1.5, 2),                 // 淨值 100 / 1.25 = 80 → 80 / 120 / 160
+            yieldStats: stats(3.125, 5, 6.25)
         )
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 100, pbrToday: 1.25, detail: d, referenceYear: 2026))
         XCTAssertEqual(valuation.methods.map(\.method), [.per, .dividend, .pbr])
@@ -85,15 +136,27 @@ final class ValuationEngineTests: XCTestCase {
         XCTAssertEqual(valuation.band.expensive, 160, accuracy: 1e-9)
         XCTAssertEqual(valuation.label, .fairLow)
         XCTAssertEqual(valuation.discount, 20.0 / 120, accuracy: 1e-9)
+        XCTAssertEqual(valuation.spread ?? 0, 1.2, accuracy: 1e-9)
     }
 
-    func testETFUsesDividendOnly() throws {
-        let dividends = (2021...2025).map { DividendYear(year: $0, cash: 2, stock: 0, payments: 4) }
-        let d = detail(kind: .etf, eps: [1, 1, 1, 1], dividends: dividends, perStats: stats(10, 12, 15))
-        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 30, pbrToday: nil, detail: d, referenceYear: 2026))
-        XCTAssertEqual(valuation.methods.map(\.method), [.dividend])
-        XCTAssertEqual(valuation.band.fair, 40, accuracy: 1e-9)
-        XCTAssertEqual(valuation.label, .cheap)
+    func testMethodsThatDisagreeAreMarkedDivergent() throws {
+        // 本益比法合理價 300、本淨比法 60 → 差 5 倍
+        let d = detail(eps: [5, 5, 5, 5], perStats: stats(12, 15, 18), pbrStats: stats(0.5, 0.6, 0.7))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 100, pbrToday: 1, detail: d, referenceYear: 2026))
+        XCTAssertEqual(valuation.label, .divergent)
+        XCTAssertFalse(valuation.isConclusive)
+    }
+
+    func testVolatilePERSkipsPERMethod() {
+        // 本益比 75 / 25 百分位差 5 倍（景氣循環股）→ 不用本益比法；沒有其他方法 → 無估值。
+        let d = detail(eps: [1, 1, 1, 1], perStats: stats(5, 15, 25))
+        XCTAssertNil(ValuationEngine.evaluate(kind: .stock, close: 50, pbrToday: nil, detail: d, referenceYear: 2026))
+    }
+
+    func testTinyEPSSkipsPERMethod() {
+        // 近 4 季 EPS 0.1、股價 50 → 目前本益比 500，不用本益比法。
+        let d = detail(eps: [0.025, 0.025, 0.025, 0.025], perStats: stats(10, 12, 15))
+        XCTAssertNil(ValuationEngine.evaluate(kind: .stock, close: 50, pbrToday: nil, detail: d, referenceYear: 2026))
     }
 
     func testLossMakingStockSkipsPER() {
@@ -106,12 +169,11 @@ final class ValuationEngineTests: XCTestCase {
         XCTAssertNil(ValuationEngine.evaluate(kind: .stock, close: 50, pbrToday: nil, detail: d, referenceYear: 2026))
     }
 
-    func testLabels() {
-        let band = ValuationBand(cheap: 80, fair: 100, expensive: 130)
-        XCTAssertEqual(ValuationEngine.label(close: 80, band: band), .cheap)
-        XCTAssertEqual(ValuationEngine.label(close: 95, band: band), .fairLow)
-        XCTAssertEqual(ValuationEngine.label(close: 120, band: band), .fairHigh)
-        XCTAssertEqual(ValuationEngine.label(close: 131, band: band), .expensive)
+    func testETFIgnoresPERAndPBR() throws {
+        let d = detail(kind: .etf, eps: [1, 1, 1, 1], dividends: paid(2021...2025, cash: 2), cashTTM: 2,
+                       perStats: stats(10, 12, 15), yieldStats: stats(2.5, 4, 5))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 30, pbrToday: 1, detail: d, referenceYear: 2026))
+        XCTAssertEqual(valuation.methods.map(\.method), [.dividend])
     }
 
     func testAnnualEPSNeedsFullYear() {

@@ -60,7 +60,7 @@ public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
     public var basisTitle: String {
         switch self {
         case .per: return "近 4 季 EPS"
-        case .dividend: return "近 5 年平均現金股利"
+        case .dividend: return "近 12 個月現金股利（上限為近 3 年平均 × 1.3）"
         case .pbr: return "每股淨值"
         }
     }
@@ -69,7 +69,7 @@ public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
     public var multipleTitle: String {
         switch self {
         case .per: return "近 5 年本益比（25 / 50 / 75 百分位）"
-        case .dividend: return "倍數（殖利率 6.25% / 5% / 3.125%）"
+        case .dividend: return "倍數（100 ÷ 近 5 年殖利率 75 / 50 / 25 百分位）"
         case .pbr: return "近 5 年本淨比（25 / 50 / 75 百分位）"
         }
     }
@@ -97,6 +97,8 @@ public enum ValuationLabel: String, Codable, Sendable, CaseIterable {
     case fairLow
     case fairHigh
     case expensive
+    /// 各方法算出的合理價差距太大，不下結論。
+    case divergent
 
     public var title: String {
         switch self {
@@ -104,8 +106,12 @@ public enum ValuationLabel: String, Codable, Sendable, CaseIterable {
         case .fairLow: return "合理偏低"
         case .fairHigh: return "合理偏高"
         case .expensive: return "昂貴"
+        case .divergent: return "估值分歧"
         }
     }
+
+    /// 四個價位區間（不含「估值分歧」）。
+    public static let zones: [ValuationLabel] = [.cheap, .fairLow, .fairHigh, .expensive]
 }
 
 /// 綜合估值：各方法價位的中位數。
@@ -115,13 +121,19 @@ public struct Valuation: Codable, Hashable, Sendable {
     public var label: ValuationLabel
     /// 折價率 =（合理價 − 現價）÷ 合理價；正值代表低於合理價。
     public var discount: Double
+    /// 各方法合理價的最高 ÷ 最低；只有一種方法時為 1。
+    public var spread: Double?
 
-    public init(methods: [MethodResult], band: ValuationBand, label: ValuationLabel, discount: Double) {
+    public init(methods: [MethodResult], band: ValuationBand, label: ValuationLabel, discount: Double, spread: Double? = nil) {
         self.methods = methods
         self.band = band
         self.label = label
         self.discount = discount
+        self.spread = spread
     }
+
+    /// 估值分歧時不給結論，也不列入「低於合理價」的排行與篩選。
+    public var isConclusive: Bool { label != .divergent }
 
     public func result(for method: ValuationMethod) -> MethodResult? {
         methods.first { $0.method == method }
@@ -296,12 +308,22 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var latestExDividendDate: String?
     public var perStats: RatioStats?
     public var pbrStats: RatioStats?
+    /// 近 5 年每日殖利率（%）的分布。
+    public var yieldStats: RatioStats?
     public var monthly: [MonthlyRatio]
+    /// 例如股票分割已調整的說明。
+    public var adjustmentNote: String?
+    /// 明細格式版本；舊版會在下次批次優先重新回補。
+    public var schemaVersion: Int?
+
+    public static let currentSchemaVersion = 2
 
     public init(
         code: String, name: String, kind: SecurityKind, updatedAt: String,
         quarterlyEPS: [QuarterEPS], dividends: [DividendYear], cashDividendTTM: Double?,
-        latestExDividendDate: String?, perStats: RatioStats?, pbrStats: RatioStats?, monthly: [MonthlyRatio]
+        latestExDividendDate: String?, perStats: RatioStats?, pbrStats: RatioStats?,
+        yieldStats: RatioStats? = nil, monthly: [MonthlyRatio], adjustmentNote: String? = nil,
+        schemaVersion: Int? = StockDetail.currentSchemaVersion
     ) {
         self.code = code
         self.name = name
@@ -313,7 +335,10 @@ public struct StockDetail: Codable, Hashable, Sendable {
         self.latestExDividendDate = latestExDividendDate
         self.perStats = perStats
         self.pbrStats = pbrStats
+        self.yieldStats = yieldStats
         self.monthly = monthly
+        self.adjustmentNote = adjustmentNote
+        self.schemaVersion = schemaVersion
     }
 
     /// 年度 EPS：只計算四季都齊全的年度，由舊到新。

@@ -37,6 +37,12 @@ struct FinMindClient {
         var date: String
         var PER: Double?
         var PBR: Double?
+        var dividend_yield: Double?
+    }
+
+    struct PriceRow: Decodable {
+        var date: String
+        var close: Double
     }
 
     struct StatementRow: Decodable {
@@ -65,6 +71,10 @@ struct FinMindClient {
 
     func statements(_ code: String, since start: String) async throws -> [StatementRow] {
         try await request("TaiwanStockFinancialStatements", stockID: code, start: start)
+    }
+
+    func prices(_ code: String, since start: String) async throws -> [PriceRow] {
+        try await request("TaiwanStockPrice", stockID: code, start: start)
     }
 
     func dividends(_ code: String, since start: String) async throws -> [DividendRow] {

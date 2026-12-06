@@ -9,6 +9,9 @@ on:
       max_refresh:
         description: "本次最多更新幾檔明細（每檔約呼叫 FinMind 3 次）"
         default: "150"
+      refresh_codes:
+        description: "優先更新的代號，逗號分隔（可留空）"
+        default: ""
 
 permissions:
   contents: write
@@ -35,6 +38,7 @@ jobs:
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
           MAX_REFRESH: ${{ github.event.inputs.max_refresh || '150' }}
+          REFRESH_CODES: ${{ github.event.inputs.refresh_codes || '' }}
         run: .build/release/lowtide-batch
 
       - name: Commit data

@@ -40,13 +40,30 @@ enum DetailBuilder {
         today: String,
         ratios: [FinMindClient.RatioRow],
         statements: [FinMindClient.StatementRow],
-        dividends: [FinMindClient.DividendRow]
+        dividends: [FinMindClient.DividendRow],
+        prices: [FinMindClient.PriceRow] = []
     ) -> StockDetail {
+        let sortedPrices = prices.filter { $0.close > 0 }.sorted { $0.date < $1.date }
+        let splits = detectSplits(sortedPrices)
+        let events = dividendEvents(dividends, splits: splits)
         let quarterly = quarterlyEPS(statements)
-        let (years, ttm, latestEx) = dividendYears(dividends, today: today)
+        let (years, ttm, latestEx) = dividendYears(events, today: today)
         let sortedRatios = ratios.sorted { $0.date < $1.date }
         let from = sortedRatios.first?.date ?? today
         let to = sortedRatios.last?.date ?? today
+
+        // 殖利率歷史：股票用 FinMind 的每日殖利率；ETF 用股價與近 12 個月配息自行計算（已調整分割）。
+        let yieldStats: RatioStats?
+        if kind == .stock {
+            yieldStats = ValuationEngine.stats(sortedRatios.compactMap(\.dividend_yield), from: from, to: to)
+        } else {
+            let series = trailingYields(prices: sortedPrices, events: events, splits: splits)
+            yieldStats = ValuationEngine.stats(series.map(\.yield), from: series.first?.date ?? today, to: series.last?.date ?? today)
+        }
+
+        let note = splits.isEmpty ? nil : "歷史股利已依股票分割調整（" + splits
+            .map { "\($0.date) 1 拆 \(Int($0.factor))" }
+            .joined(separator: "、") + "）"
 
         return StockDetail(
             code: code,
@@ -59,8 +76,74 @@ enum DetailBuilder {
             latestExDividendDate: latestEx,
             perStats: ValuationEngine.stats(sortedRatios.compactMap(\.PER), from: from, to: to).map(rounded),
             pbrStats: ValuationEngine.stats(sortedRatios.compactMap(\.PBR), from: from, to: to).map(rounded),
-            monthly: monthly(sortedRatios)
+            yieldStats: yieldStats.map(rounded),
+            monthly: monthly(sortedRatios),
+            adjustmentNote: note
         )
+    }
+
+    struct Split {
+        var date: String
+        var factor: Double
+    }
+
+    struct DividendEvent {
+        var exDate: String
+        var cash: Double
+        var stock: Double
+    }
+
+    /// 相鄰兩個交易日收盤價相差接近整數倍（2、3、4…）視為股票分割。
+    static func detectSplits(_ sortedPrices: [FinMindClient.PriceRow]) -> [Split] {
+        var splits: [Split] = []
+        for (previous, current) in zip(sortedPrices, sortedPrices.dropFirst()) {
+            let ratio = previous.close / current.close
+            let factor = ratio.rounded()
+            if factor >= 2, abs(ratio - factor) / factor < 0.08 {
+                splits.append(Split(date: current.date, factor: factor))
+            }
+        }
+        return splits
+    }
+
+    /// 某日期之前發生的分割，累積要除以的倍數。
+    static func splitFactor(before date: String, splits: [Split]) -> Double {
+        splits.filter { $0.date > date }.reduce(1) { $0 * $1.factor }
+    }
+
+    /// 整理成除權息事件，分割前的金額換算成分割後的每股金額。
+    static func dividendEvents(_ rows: [FinMindClient.DividendRow], splits: [Split]) -> [DividendEvent] {
+        rows.compactMap { row in
+            let cash = (row.CashEarningsDistribution ?? 0) + (row.CashStatutorySurplus ?? 0)
+            let stock = (row.StockEarningsDistribution ?? 0) + (row.StockStatutorySurplus ?? 0)
+            guard cash > 0 || stock > 0 else { return nil }
+            let exDate = [row.CashExDividendTradingDate, row.StockExDividendTradingDate]
+                .compactMap { $0 }
+                .first { !$0.isEmpty } ?? row.date
+            let factor = splitFactor(before: exDate, splits: splits)
+            return DividendEvent(exDate: exDate, cash: cash / factor, stock: stock / factor)
+        }
+        .sorted { $0.exDate < $1.exDate }
+    }
+
+    /// 每個交易日的「近 12 個月現金股利 ÷ 收盤價」（%）。
+    /// 從第一次配息滿一年後才開始算，避免第一年只配了一部分而低估殖利率。
+    static func trailingYields(
+        prices: [FinMindClient.PriceRow], events: [DividendEvent], splits: [Split]
+    ) -> [(date: String, yield: Double)] {
+        let cashEvents = events.filter { $0.cash > 0 }
+        guard let first = cashEvents.first else { return [] }
+        let start = shiftYear(first.exDate, by: 1)
+        return prices.compactMap { price in
+            guard price.date >= start else { return nil }
+            let windowStart = shiftYear(price.date, by: -1)
+            let cash = cashEvents
+                .filter { $0.exDate > windowStart && $0.exDate <= price.date }
+                .reduce(0) { $0 + $1.cash }
+            let close = price.close / splitFactor(before: price.date, splits: splits)
+            guard cash > 0, close > 0 else { return nil }
+            return (price.date, cash / close * 100)
+        }
     }
 
     /// 財報日期 → 季別：03-31 → Q1 … 12-31 → Q4。保留最近 12 季。
@@ -88,32 +171,24 @@ enum DetailBuilder {
 
     /// 依除權息日所在年份加總股利；回傳年度表、近 12 個月現金股利、最近一次除權息日。
     static func dividendYears(
-        _ rows: [FinMindClient.DividendRow], today: String
+        _ events: [DividendEvent], today: String
     ) -> (years: [DividendYear], cashTTM: Double?, latestEx: String?) {
         let oneYearAgo = shiftYear(today, by: -1)
         var byYear: [Int: DividendYear] = [:]
         var cashTTM = 0.0
         var latestEx: String?
 
-        for row in rows {
-            let cash = (row.CashEarningsDistribution ?? 0) + (row.CashStatutorySurplus ?? 0)
-            let stock = (row.StockEarningsDistribution ?? 0) + (row.StockStatutorySurplus ?? 0)
-            guard cash > 0 || stock > 0 else { continue }
-
-            let exDate = [row.CashExDividendTradingDate, row.StockExDividendTradingDate]
-                .compactMap { $0 }
-                .first { !$0.isEmpty } ?? row.date
-            guard let year = Int(exDate.prefix(4)) else { continue }
-
+        for event in events {
+            guard let year = Int(event.exDate.prefix(4)) else { continue }
             var entry = byYear[year] ?? DividendYear(year: year, cash: 0, stock: 0, payments: 0)
-            entry.cash += cash
-            entry.stock += stock
-            if cash > 0 { entry.payments += 1 }
+            entry.cash += event.cash
+            entry.stock += event.stock
+            if event.cash > 0 { entry.payments += 1 }
             byYear[year] = entry
 
-            if exDate <= today {
-                if exDate > oneYearAgo { cashTTM += cash }
-                if latestEx == nil || exDate > latestEx! { latestEx = exDate }
+            if event.exDate <= today {
+                if event.exDate > oneYearAgo { cashTTM += event.cash }
+                if latestEx == nil || event.exDate > latestEx! { latestEx = event.exDate }
             }
         }
 
@@ -167,7 +242,8 @@ extension Valuation {
             },
             band: r(self.band),
             label: label,
-            discount: roundTo(discount, 4)
+            discount: roundTo(discount, 4),
+            spread: spread.map { roundTo($0) }
         )
     }
 }

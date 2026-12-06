@@ -100,7 +100,11 @@ struct StockDetailView: View {
                 Spacer()
                 LabelBadge(label: stock.valuation?.label)
             }
-            if let valuation = stock.valuation {
+            if let valuation = stock.valuation, !valuation.isConclusive {
+                Text("各方法算出的合理價相差 \(Format.number(valuation.spread, digits: 1)) 倍，這檔不適合用單一價位判斷貴或便宜。請看下方各方法的價位。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else if let valuation = stock.valuation {
                 ValuationGauge(band: valuation.band, price: stock.close)
                 HStack(spacing: 8) {
                     Image(systemName: valuation.discount >= 0 ? "arrow.down.right" : "arrow.up.right")
@@ -108,7 +112,7 @@ struct StockDetailView: View {
                          ? "現價比合理價低 \(Format.percent(valuation.discount))"
                          : "現價比合理價高 \(Format.percent(-valuation.discount))")
                     Spacer()
-                    Text("\(valuation.methods.count) 種方法取中位數")
+                    Text(confidenceText(valuation))
                         .foregroundStyle(.secondary)
                 }
                 .font(.subheadline)
@@ -125,6 +129,11 @@ struct StockDetailView: View {
             }
         }
         .card(padding: 18)
+    }
+
+    private func confidenceText(_ valuation: Valuation) -> String {
+        guard valuation.methods.count > 1, let spread = valuation.spread else { return "只用 1 種方法" }
+        return "\(valuation.methods.count) 種方法 · 差距 \(Format.number(spread, digits: 1)) 倍"
     }
 
     private func metrics(_ stock: StockSummary) -> some View {
@@ -250,6 +259,9 @@ struct StockDetailView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if let note = detail.adjustmentNote {
+                Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+            }
             Text("依除權息日所在年份加總。").font(.caption2).foregroundStyle(.tertiary)
         }
         .card(padding: 18)
@@ -273,7 +285,7 @@ struct StockDetailView: View {
                 MethodRow(method: method, result: stock.valuation?.result(for: method), detail: detail, price: stock.close)
                 if index < methods.count - 1 { Divider() }
             }
-            Text("綜合合理價 = 各方法便宜 / 合理 / 昂貴價的中位數。")
+            Text("綜合合理價 = 各方法便宜 / 合理 / 昂貴價的中位數；各方法合理價相差超過 2.5 倍時標為「估值分歧」。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.top, 8)
@@ -360,8 +372,8 @@ private struct MethodRow: View {
 
     private var reason: String {
         switch method {
-        case .per: return "近 4 季 EPS 小於等於 0，或本益比歷史不足，不計算。"
-        case .dividend: return "近 5 年有 2 年以上沒配息（ETF：尚無完整年度配息），不計算。"
+        case .per: return "近 4 季 EPS 小於等於 0 或太小（本益比超過 100）、本益比歷史波動太大（景氣循環股）或不足，不計算。"
+        case .dividend: return "近 5 年有 2 年以上沒配息、近 12 個月沒配息，或殖利率歷史不足（ETF：尚無完整年度配息），不計算。"
         case .pbr: return "缺少本淨比或歷史不足，不計算。"
         }
     }

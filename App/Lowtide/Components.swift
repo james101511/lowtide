@@ -42,7 +42,15 @@ enum Format {
         (shares / 1000).formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))
     }
 
-    /// 折價率的短句：「低於合理 12%」或「高於合理 8%」。
+    /// 折價率的短句：「低於合理 12%」或「高於合理 8%」；估值分歧時說明差距。
+    static func discount(_ valuation: Valuation?) -> String? {
+        guard let valuation else { return nil }
+        if !valuation.isConclusive {
+            return "方法差 \(number(valuation.spread, digits: 1)) 倍"
+        }
+        return discount(valuation.discount)
+    }
+
     static func discount(_ value: Double?) -> String? {
         guard let value else { return nil }
         return value >= 0
@@ -143,7 +151,7 @@ struct StockRow: View {
             }
             VStack(alignment: .trailing, spacing: 4) {
                 LabelBadge(label: stock.valuation?.label, compact: true)
-                Text(Format.discount(stock.valuation?.discount) ?? " ")
+                Text(Format.discount(stock.valuation) ?? " ")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -273,13 +281,14 @@ struct DistributionBar: View {
     var counts: [ValuationLabel: Int]
 
     var body: some View {
-        let total = max(counts.values.reduce(0, +), 1)
+        let total = max(ValuationLabel.zones.reduce(0) { $0 + (counts[$1] ?? 0) }, 1)
         VStack(alignment: .leading, spacing: 12) {
             GeometryReader { geo in
                 HStack(spacing: 3) {
                     ForEach(ValuationLabel.allCases, id: \.self) { label in
                         let count = counts[label] ?? 0
-                        if count > 0 {
+                        // 估值分歧的檔數只列在圖例，不畫進價位分布條。
+                        if count > 0, label != .divergent {
                             RoundedRectangle(cornerRadius: 4)
                                 .fill(label.color)
                                 .frame(width: max(geo.size.width * CGFloat(count) / CGFloat(total) - 3, 4))

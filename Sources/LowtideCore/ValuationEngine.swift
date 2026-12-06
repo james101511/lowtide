@@ -1,24 +1,44 @@
 import Foundation
 
-/// 合理價公式的參數。預設值對應 PRD：百分位 25 / 50 / 75，股利倍數 16 / 20 / 32。
+/// 合理價公式的參數。
+///
+/// 三種方法都是「基礎數字 × 這檔股票自己近 5 年的倍數分布（25 / 50 / 75 百分位）」：
+/// - 本益比法：近 4 季 EPS × 本益比
+/// - 股利法：近 12 個月現金股利 × (100 ÷ 殖利率)；殖利率越高價格越便宜，所以便宜價用 75 百分位殖利率
+/// - 本淨比法：每股淨值 × 本淨比
 public struct ValuationParameters: Codable, Hashable, Sendable {
-    /// 股利法倍數：16 倍 = 殖利率 6.25%，20 倍 = 5%，32 倍 = 3.125%。
-    public var dividendMultiples: ValuationBand
-    /// 股利法取幾年平均。
+    /// 股利法的配息穩定度檢查：近幾個完整年度。
     public var dividendYears: Int
-    /// 本益比、本淨比至少要有幾個交易日的歷史才計算。
+    /// 本益比、本淨比、殖利率至少要有幾個交易日的歷史才計算。
     public var minRatioSamples: Int
+    /// 本益比或殖利率的 75 百分位 ÷ 25 百分位超過這個值，代表倍數忽高忽低（景氣循環、獲利或配息不穩），不用該方法。
+    public var maxPERSpread: Double
+    /// 股利法基礎數字的上限：近 3 個完整年度平均配息 × 這個倍數，避免一時暴增的配息讓價位虛高。
+    public var dividendSpikeCap: Double
+    /// 目前本益比（收盤價 ÷ 近 4 季 EPS）超過這個值，代表 EPS 太小，不用本益比法。
+    public var maxCurrentPER: Double
+    /// 各方法合理價最高 ÷ 最低超過這個值，標為「估值分歧」。
+    public var maxMethodSpread: Double
 
-    public init(dividendMultiples: ValuationBand, dividendYears: Int, minRatioSamples: Int) {
-        self.dividendMultiples = dividendMultiples
+    public init(
+        dividendYears: Int, minRatioSamples: Int, maxPERSpread: Double, dividendSpikeCap: Double,
+        maxCurrentPER: Double, maxMethodSpread: Double
+    ) {
         self.dividendYears = dividendYears
         self.minRatioSamples = minRatioSamples
+        self.maxPERSpread = maxPERSpread
+        self.dividendSpikeCap = dividendSpikeCap
+        self.maxCurrentPER = maxCurrentPER
+        self.maxMethodSpread = maxMethodSpread
     }
 
     public static let standard = ValuationParameters(
-        dividendMultiples: ValuationBand(cheap: 16, fair: 20, expensive: 32),
         dividendYears: 5,
-        minRatioSamples: 120
+        minRatioSamples: 120,
+        maxPERSpread: 2.5,
+        dividendSpikeCap: 1.3,
+        maxCurrentPER: 100,
+        maxMethodSpread: 2.5
     )
 }
 
@@ -53,35 +73,37 @@ public enum ValuationEngine {
         return quarters.suffix(4).reduce(0) { $0 + $1.eps }
     }
 
-    /// 股利法的基礎數字：近 N 個完整年度的平均現金股利。
+    /// 股利法的配息穩定度檢查。
     ///
-    /// - 股票：N 年中最多只能有 1 年沒配息，否則不計算（PRD：2 年以上沒配息不計算）。
-    /// - ETF：成立未滿 N 年時，用實際配息年數平均，並附註說明。
-    public static func dividendBasis(
+    /// - 股票：近 N 個完整年度中最多只能有 1 年沒配息（PRD：2 年以上沒配息不計算）。
+    /// - ETF：至少有一個完整年度配過息；未滿 N 年時附註說明。
+    public static func dividendEligibility(
         dividends: [DividendYear], kind: SecurityKind, referenceYear: Int, years: Int
-    ) -> (average: Double, yearsUsed: Int, note: String?)? {
-        let windowStart = referenceYear - years
+    ) -> (eligible: Bool, note: String?) {
         let cashByYear = Dictionary(dividends.map { ($0.year, $0.cash) }, uniquingKeysWith: +)
-
         switch kind {
         case .stock:
-            let window = windowStart..<referenceYear
-            let paidYears = window.filter { (cashByYear[$0] ?? 0) > 0 }.count
-            guard paidYears >= years - 1 else { return nil }
-            let total = window.reduce(0) { $0 + (cashByYear[$1] ?? 0) }
-            guard total > 0 else { return nil }
-            return (total / Double(years), years, nil)
-
+            let paidYears = ((referenceYear - years)..<referenceYear).filter { (cashByYear[$0] ?? 0) > 0 }.count
+            return (paidYears >= years - 1, nil)
         case .etf:
-            guard let firstPaid = cashByYear.filter({ $0.value > 0 }).keys.min() else { return nil }
-            let start = Swift.max(windowStart, firstPaid)
-            let yearsUsed = referenceYear - start
-            guard yearsUsed >= 1 else { return nil }
-            let total = (start..<referenceYear).reduce(0) { $0 + (cashByYear[$1] ?? 0) }
-            guard total > 0 else { return nil }
-            let note = yearsUsed < years ? "資料未滿 \(years) 年（以 \(yearsUsed) 年平均）" : nil
-            return (total / Double(yearsUsed), yearsUsed, note)
+            guard let firstPaid = cashByYear.filter({ $0.value > 0 }).keys.min(), firstPaid < referenceYear else {
+                return (false, nil)
+            }
+            let yearsUsed = referenceYear - firstPaid
+            return (true, yearsUsed < years ? "配息紀錄未滿 \(years) 年，殖利率歷史較短" : nil)
         }
+    }
+
+    /// 股利法的基礎數字：近 12 個月現金股利，但不超過近 3 個完整年度平均的 `cap` 倍。
+    public static func dividendBasis(
+        ttm: Double, dividends: [DividendYear], referenceYear: Int, cap: Double
+    ) -> (value: Double, note: String?) {
+        let cashByYear = Dictionary(dividends.map { ($0.year, $0.cash) }, uniquingKeysWith: +)
+        let recent = ((referenceYear - 3)..<referenceYear).compactMap { cashByYear[$0] }.filter { $0 > 0 }
+        guard !recent.isEmpty else { return (ttm, nil) }
+        let limit = recent.reduce(0, +) / Double(recent.count) * cap
+        guard ttm > limit else { return (ttm, nil) }
+        return (limit, "近 12 個月配息明顯高於過去，以近 \(recent.count) 年平均的 \(cap) 倍計算")
     }
 
     /// 從去年往回數，連續有配現金股利的年數。
@@ -107,12 +129,16 @@ public enum ValuationEngine {
         percentile(values, 0.5) ?? 0
     }
 
+    static func percentText(_ value: Double) -> String {
+        "\((value * 100).rounded() / 100)%"
+    }
+
     /// 計算一檔股票或 ETF 的合理價。三種方法都無法計算時回傳 nil。
     ///
     /// - Parameters:
     ///   - close: 收盤價。
     ///   - pbrToday: 今日本淨比，用來反推每股淨值（每股淨值 = 收盤價 ÷ 本淨比）。
-    ///   - referenceYear: 計算股利平均時的「今年」；取今年之前的完整年度。
+    ///   - referenceYear: 配息穩定度檢查的「今年」；檢查今年之前的完整年度。
     public static func evaluate(
         kind: SecurityKind,
         close: Double,
@@ -124,23 +150,32 @@ public enum ValuationEngine {
         guard close > 0 else { return nil }
         var results: [MethodResult] = []
 
+        // 本益比法：EPS 太小或本益比忽高忽低時不用。
         if kind == .stock,
-           let eps = ttmEPS(detail.quarterlyEPS), eps > 0,
-           let stats = detail.perStats, stats.count >= params.minRatioSamples {
+           let eps = ttmEPS(detail.quarterlyEPS), eps > 0, close / eps <= params.maxCurrentPER,
+           let stats = detail.perStats, stats.count >= params.minRatioSamples,
+           stats.p25 > 0, stats.p75 / stats.p25 <= params.maxPERSpread {
             let multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)
             results.append(MethodResult(method: .per, basis: eps, multiples: multiples, band: multiples.scaled(by: eps)))
         }
 
-        if let basis = dividendBasis(
+        // 股利法：和自己近 5 年的殖利率比較，不用固定倍數。
+        let eligibility = dividendEligibility(
             dividends: detail.dividends, kind: kind, referenceYear: referenceYear, years: params.dividendYears
-        ) {
-            let multiples = params.dividendMultiples
-            results.append(MethodResult(
-                method: .dividend, basis: basis.average, multiples: multiples,
-                band: multiples.scaled(by: basis.average), note: basis.note
-            ))
+        )
+        if eligibility.eligible,
+           let ttm = detail.cashDividendTTM, ttm > 0,
+           let yields = detail.yieldStats, yields.count >= params.minRatioSamples,
+           yields.p25 > 0, yields.p75 / yields.p25 <= params.maxPERSpread {
+            let basis = dividendBasis(ttm: ttm, dividends: detail.dividends, referenceYear: referenceYear, cap: params.dividendSpikeCap)
+            let multiples = ValuationBand(cheap: 100 / yields.p75, fair: 100 / yields.p50, expensive: 100 / yields.p25)
+            let note = ["近 5 年殖利率 \(percentText(yields.p75)) / \(percentText(yields.p50)) / \(percentText(yields.p25))", basis.note, eligibility.note]
+                .compactMap { $0 }
+                .joined(separator: "；")
+            results.append(MethodResult(method: .dividend, basis: basis.value, multiples: multiples, band: multiples.scaled(by: basis.value), note: note))
         }
 
+        // 本淨比法。
         if kind == .stock,
            let pbr = pbrToday, pbr > 0,
            let stats = detail.pbrStats, stats.count >= params.minRatioSamples {
@@ -156,11 +191,17 @@ public enum ValuationEngine {
             expensive: median(results.map(\.band.expensive))
         )
         guard band.fair > 0 else { return nil }
+
+        let fairs = results.map(\.band.fair)
+        let spread = (fairs.max() ?? 0) / Swift.max(fairs.min() ?? 1, .leastNonzeroMagnitude)
+        let label = spread > params.maxMethodSpread ? .divergent : label(close: close, band: band)
+
         return Valuation(
             methods: results,
             band: band,
-            label: label(close: close, band: band),
-            discount: (band.fair - close) / band.fair
+            label: label,
+            discount: (band.fair - close) / band.fair,
+            spread: spread
         )
     }
 }

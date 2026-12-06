@@ -44,7 +44,8 @@ struct ScreenerCriteria: Equatable {
         case .etf: if stock.kind != .etf { return false }
         }
         if value != .any {
-            guard let band = stock.valuation?.band else { return false }
+            guard let valuation = stock.valuation, valuation.isConclusive else { return false }
+            let band = valuation.band
             switch value {
             case .any: break
             case .belowExpensive: if stock.close > band.expensive { return false }
@@ -66,7 +67,12 @@ struct ScreenerCriteria: Equatable {
     func sorted(_ stocks: [StockSummary]) -> [StockSummary] {
         switch sort {
         case .discount:
-            return stocks.sorted { ($0.valuation?.discount ?? -.infinity) > ($1.valuation?.discount ?? -.infinity) }
+            // 估值分歧的排在最後。
+            func key(_ s: StockSummary) -> Double {
+                guard let v = s.valuation, v.isConclusive else { return -.infinity }
+                return v.discount
+            }
+            return stocks.sorted { key($0) > key($1) }
         case .yield:
             return stocks.sorted { ($0.dividendYield ?? 0) > ($1.dividendYield ?? 0) }
         case .per:

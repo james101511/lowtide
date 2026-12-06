@@ -46,6 +46,7 @@ extension ValuationLabel {
         case .fairLow: return Color(red: 0.10, green: 0.66, blue: 0.62)
         case .fairHigh: return Color(red: 0.96, green: 0.60, blue: 0.16)
         case .expensive: return Color(red: 0.91, green: 0.30, blue: 0.36)
+        case .divergent: return Color(red: 0.50, green: 0.48, blue: 0.62)
         }
     }
 
@@ -55,6 +56,7 @@ extension ValuationLabel {
         case .fairLow: return "minus.circle.fill"
         case .fairHigh: return "arrow.up.right.circle.fill"
         case .expensive: return "arrow.up.circle.fill"
+        case .divergent: return "questionmark.circle.fill"
         }
     }
 }

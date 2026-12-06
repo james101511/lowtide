@@ -3,7 +3,7 @@ import LowtideCore
 
 /// 每日批次：
 /// 1. 抓證交所、櫃買中心全市場收盤價與本益比（4 次呼叫）。
-/// 2. 從 FinMind 回補或更新最多 `MAX_REFRESH` 檔的明細（EPS、股利、5 年本益比 / 本淨比）。
+/// 2. 從 FinMind 回補或更新最多 `MAX_REFRESH` 檔的明細（EPS、股利、5 年本益比 / 本淨比 / 殖利率）。
 ///    尚未有明細的先做（成交量大的優先），其餘依最後更新日期由舊到新輪流更新。
 /// 3. 用明細算出每檔的合理價，寫出 `stocks.json` 與 `meta.json`。
 ///
@@ -12,6 +12,7 @@ import LowtideCore
 /// - `FINMIND_TOKEN`：FinMind token，可不填（額度較低）
 /// - `MAX_REFRESH`：本次最多更新幾檔明細，預設 150
 /// - `FINMIND_DELAY`：每次呼叫 FinMind 間隔秒數，預設 0.5
+/// - `REFRESH_CODES`：優先更新的代號，逗號分隔（例如 `2330,0050`）
 @main
 struct LowtideBatch {
     static func main() async {
@@ -29,6 +30,7 @@ struct Config {
     var token: String?
     var maxRefresh: Int
     var delay: TimeInterval
+    var priorityCodes: [String] = []
 
     static func fromEnvironment() -> Config {
         let env = ProcessInfo.processInfo.environment
@@ -36,7 +38,11 @@ struct Config {
             dataDirectory: URL(fileURLWithPath: env["DATA_DIR"] ?? "data", isDirectory: true),
             token: env["FINMIND_TOKEN"].flatMap { $0.isEmpty ? nil : $0 },
             maxRefresh: env["MAX_REFRESH"].flatMap(Int.init) ?? 150,
-            delay: env["FINMIND_DELAY"].flatMap(Double.init) ?? 0.5
+            delay: env["FINMIND_DELAY"].flatMap(Double.init) ?? 0.5,
+            priorityCodes: (env["REFRESH_CODES"] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
         )
     }
 }
@@ -145,13 +151,19 @@ struct Runner {
 
     /// 沒有明細的先做（成交量大的優先），再依明細更新日期由舊到新；今天已更新的跳過。
     func refreshQueue(quotes: [DailyQuote], details: [String: StockDetail], today: String) -> [DailyQuote] {
-        let missing = quotes.filter { details[$0.code] == nil }.sorted { $0.volume > $1.volume }
+        // 沒有明細、或明細是舊格式（缺殖利率歷史）的，都要優先回補。
+        func current(_ code: String) -> StockDetail? {
+            details[code].flatMap { $0.schemaVersion == StockDetail.currentSchemaVersion ? $0 : nil }
+        }
+        let missing = quotes.filter { current($0.code) == nil }.sorted { $0.volume > $1.volume }
         let stale = quotes
-            .compactMap { quote in details[quote.code].map { (quote, $0.updatedAt) } }
+            .compactMap { quote in current(quote.code).map { (quote, $0.updatedAt) } }
             .filter { $0.1 < today }
             .sorted { $0.1 < $1.1 }
             .map(\.0)
-        return Array((missing + stale).prefix(max(0, config.maxRefresh)))
+        let priority = config.priorityCodes.compactMap { code in quotes.first { $0.code == code } }
+        let rest = (missing + stale).filter { !config.priorityCodes.contains($0.code) }
+        return Array((priority + rest).prefix(max(0, config.maxRefresh)))
     }
 
     func fetchDetail(_ quote: DailyQuote, client: FinMindClient, now: Date, today: String) async throws -> StockDetail {
@@ -161,15 +173,19 @@ struct Runner {
 
         var ratios: [FinMindClient.RatioRow] = []
         var statements: [FinMindClient.StatementRow] = []
+        var prices: [FinMindClient.PriceRow] = []
         if quote.kind == .stock {
             ratios = try await client.ratios(quote.code, since: fiveYearsAgo)
             statements = try await client.statements(quote.code, since: threeYearsAgo)
+        } else {
+            // ETF 沒有本益比資料，用 5 年股價自行計算殖利率歷史，並偵測股票分割。
+            prices = try await client.prices(quote.code, since: fiveYearsAgo)
         }
         let dividends = try await client.dividends(quote.code, since: elevenYearsAgo)
 
         return DetailBuilder.build(
             code: quote.code, name: quote.name, kind: quote.kind, today: today,
-            ratios: ratios, statements: statements, dividends: dividends
+            ratios: ratios, statements: statements, dividends: dividends, prices: prices
         )
     }
 

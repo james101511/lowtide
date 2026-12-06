@@ -125,7 +125,7 @@ struct OverviewView: View {
 
     private var mostUndervalued: [StockSummary] {
         store.stocks
-            .filter { $0.volume >= Self.minimumVolume && ($0.valuation?.discount ?? -1) > 0 }
+            .filter { $0.volume >= Self.minimumVolume && $0.valuation?.isConclusive == true && ($0.valuation?.discount ?? -1) > 0 }
             .sorted { ($0.valuation?.discount ?? 0) > ($1.valuation?.discount ?? 0) }
             .prefix(8)
             .map { $0 }
