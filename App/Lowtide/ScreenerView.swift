@@ -35,6 +35,7 @@ struct ScreenerCriteria: Equatable {
     static let highYield = ScreenerCriteria(scope: .all, minYield: 5, minConsecutiveYears: 5, sort: .yield)
     static let lowPER = ScreenerCriteria(scope: .stock, maxPER: 12, sort: .per)
     static let belowFair = ScreenerCriteria(scope: .all, value: .belowFair, sort: .discount)
+    static let cheapETF = ScreenerCriteria(scope: .etf, value: .belowFair, sort: .discount)
 
     func matches(_ stock: StockSummary) -> Bool {
         switch scope {
@@ -80,75 +81,147 @@ struct ScreenerView: View {
     @Environment(MarketStore.self) private var store
     @State private var criteria = ScreenerCriteria()
 
-    private static let displayLimit = 200
+    private static let displayLimit = 100
+
+    private struct Preset: Identifiable {
+        var id: String { title }
+        var title: String
+        var symbol: String
+        var criteria: ScreenerCriteria
+    }
+
+    private let presets = [
+        Preset(title: "低於合理價", symbol: "arrow.down.circle", criteria: .belowFair),
+        Preset(title: "高股息", symbol: "banknote", criteria: .highYield),
+        Preset(title: "低本益比", symbol: "chart.bar", criteria: .lowPER),
+        Preset(title: "便宜 ETF", symbol: "square.stack.3d.up", criteria: .cheapETF),
+    ]
 
     var body: some View {
         let results = criteria.sorted(store.stocks.filter(criteria.matches))
 
         NavigationStack {
-            List {
-                Section {
-                    Picker("範圍", selection: $criteria.scope) {
-                        ForEach(ScreenerCriteria.Scope.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    Picker("估值", selection: $criteria.value) {
-                        ForEach(ScreenerCriteria.ValueFilter.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    Stepper(value: $criteria.minYield, in: 0...15, step: 0.5) {
-                        thresholdLabel("殖利率至少", criteria.minYield == 0 ? "不限" : "\(Format.number(criteria.minYield, digits: 1))%")
-                    }
-                    Stepper(value: $criteria.maxPER, in: 0...50, step: 1) {
-                        thresholdLabel("本益比最高", criteria.maxPER == 0 ? "不限" : Format.number(criteria.maxPER, digits: 0))
-                    }
-                    Stepper(value: $criteria.maxPBR, in: 0...10, step: 0.1) {
-                        thresholdLabel("本淨比最高", criteria.maxPBR == 0 ? "不限" : Format.number(criteria.maxPBR, digits: 1))
-                    }
-                    Stepper(value: $criteria.minConsecutiveYears, in: 0...15) {
-                        thresholdLabel("連續配息至少", criteria.minConsecutiveYears == 0 ? "不限" : "\(criteria.minConsecutiveYears) 年")
-                    }
-                    Picker("排序", selection: $criteria.sort) {
-                        ForEach(ScreenerCriteria.Sort.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                } header: {
-                    HStack {
-                        Text("條件")
-                        Spacer()
-                        Menu("預設策略") {
-                            Button("高股息（殖利率 ≥ 5%、連續配息 ≥ 5 年）") { criteria = .highYield }
-                            Button("低本益比（本益比 ≤ 12）") { criteria = .lowPER }
-                            Button("低於合理價") { criteria = .belowFair }
-                            Divider()
-                            Button("清除條件") { criteria = ScreenerCriteria() }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: Theme.spacing) {
+                    presetStrip
+                    filterCard
+                    SectionTitle("結果", subtitle: results.count > Self.displayLimit
+                                 ? "\(results.count) 檔，顯示前 \(Self.displayLimit) 檔"
+                                 : "\(results.count) 檔") {
+                        Menu {
+                            Picker("排序", selection: $criteria.sort) {
+                                ForEach(ScreenerCriteria.Sort.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                        } label: {
+                            Label("依\(criteria.sort.rawValue)", systemImage: "arrow.up.arrow.down")
+                                .font(.subheadline.weight(.medium))
                         }
-                        .font(.caption)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
                     }
-                }
-
-                Section {
-                    ForEach(results.prefix(Self.displayLimit)) { stock in
-                        NavigationLink(value: stock.code) { StockRow(stock: stock) }
-                    }
-                } header: {
-                    Text(results.count > Self.displayLimit
-                         ? "結果 \(results.count) 檔（顯示前 \(Self.displayLimit) 檔）"
-                         : "結果 \(results.count) 檔")
-                } footer: {
+                    StockListCard(stocks: Array(results.prefix(Self.displayLimit)))
                     DataDateFooter(date: store.snapshot?.date)
                 }
+                .padding(Theme.pagePadding)
+                .page()
             }
+            .background(Theme.background)
             .navigationTitle("篩選")
-            .navigationDestination(for: String.self) { code in
-                StockDetailView(code: code)
-            }
+            .navigationDestination(for: String.self) { StockDetailView(code: $0) }
         }
     }
 
-    private func thresholdLabel(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value).foregroundStyle(.secondary).monospacedDigit()
+    private var presetStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(presets) { preset in
+                    let selected = criteria == preset.criteria
+                    Button {
+                        withAnimation(.snappy) { criteria = selected ? ScreenerCriteria() : preset.criteria }
+                    } label: {
+                        Label(preset.title, systemImage: preset.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .foregroundStyle(selected ? .white : .primary)
+                            .background(selected ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.card), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(selected ? 0 : 0.08)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 1)
         }
+    }
+
+    private var filterCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("條件").font(.headline)
+                Spacer()
+                if criteria != ScreenerCriteria() {
+                    Button("清除") { withAnimation(.snappy) { criteria = ScreenerCriteria() } }
+                        .font(.subheadline)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+
+            Picker("範圍", selection: $criteria.scope) {
+                ForEach(ScreenerCriteria.Scope.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
+                FilterChip(title: "估值", selection: $criteria.value, active: criteria.value != .any,
+                           options: ScreenerCriteria.ValueFilter.allCases.map { ($0.rawValue, $0) })
+                FilterChip(title: "殖利率至少", selection: $criteria.minYield, active: criteria.minYield > 0,
+                           options: [("不限", 0)] + [3.0, 4, 5, 6, 7, 8].map { ("\(Format.number($0, digits: 0))%", $0) })
+                FilterChip(title: "本益比最高", selection: $criteria.maxPER, active: criteria.maxPER > 0,
+                           options: [("不限", 0)] + [8.0, 10, 12, 15, 20, 25].map { (Format.number($0, digits: 0), $0) })
+                FilterChip(title: "本淨比最高", selection: $criteria.maxPBR, active: criteria.maxPBR > 0,
+                           options: [("不限", 0)] + [0.8, 1, 1.5, 2, 3].map { (Format.number($0, digits: 1), $0) })
+                FilterChip(title: "連續配息至少", selection: $criteria.minConsecutiveYears, active: criteria.minConsecutiveYears > 0,
+                           options: [("不限", 0)] + [3, 5, 8, 10].map { ("\($0) 年", $0) })
+            }
+        }
+        .card(padding: 18)
+    }
+}
+
+/// 一個條件方塊：左邊標題、右邊原生選單；有設定時以主色標示。
+private struct FilterChip<Value: Hashable>: View {
+    var title: String
+    @Binding var selection: Value
+    var active: Bool
+    var options: [(String, Value)]
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.subheadline)
+                .foregroundStyle(active ? Theme.accent : .secondary)
+            Spacer(minLength: 4)
+            Picker(title, selection: $selection) {
+                ForEach(options.indices, id: \.self) { index in
+                    Text(options[index].0).tag(options[index].1)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .tint(active ? Theme.accent : .primary)
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .frame(minHeight: 40)
+        .background(active ? Theme.accent.opacity(0.10) : Theme.subtleFill,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(active ? Theme.accent.opacity(0.4) : .clear)
+        )
     }
 }

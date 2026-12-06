@@ -11,22 +11,47 @@ struct StockDetailView: View {
     @State private var loadError: String?
 
     var body: some View {
-        Group {
+        ScrollView {
             if let stock = store.stock(code) {
-                content(stock)
+                VStack(alignment: .leading, spacing: Theme.spacing) {
+                    hero(stock)
+                    valuationCard(stock)
+                    metrics(stock)
+                    if let detail {
+                        if stock.kind == .stock { epsCard(detail) }
+                        dividendCard(stock, detail)
+                        methodsCard(stock, detail)
+                    } else if let loadError {
+                        Label(loadError, systemImage: "info.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .card()
+                    } else {
+                        ProgressView().frame(maxWidth: .infinity).padding()
+                    }
+                    DataDateFooter(date: store.snapshot?.date)
+                }
+                .padding(Theme.pagePadding)
+                .page()
             } else {
                 ContentUnavailableView("找不到 \(code)", systemImage: "questionmark.circle")
+                    .padding(.top, 80)
             }
         }
+        .background(Theme.background)
         .navigationTitle(store.stock(code)?.name ?? code)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .toolbar {
             ToolbarItem {
                 Button {
-                    watchlist.toggle(code)
+                    withAnimation { watchlist.toggle(code) }
                 } label: {
                     Label(watchlist.contains(code) ? "移出自選" : "加入自選",
                           systemImage: watchlist.contains(code) ? "star.fill" : "star")
                 }
+                .tint(watchlist.contains(code) ? .yellow : Theme.accent)
             }
         }
         .task(id: code) {
@@ -42,75 +67,52 @@ struct StockDetailView: View {
         }
     }
 
-    private func content(_ stock: StockSummary) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                header(stock)
-                valuationCard(stock)
-                if let detail {
-                    if stock.kind == .stock { epsSection(detail) }
-                    dividendSection(stock, detail)
-                    methodsSection(stock, detail)
-                } else if let loadError {
-                    Label(loadError, systemImage: "info.circle").foregroundStyle(.secondary)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity)
-                }
-                DataDateFooter(date: store.snapshot?.date)
-            }
-            .padding()
-            .frame(maxWidth: 820, alignment: .leading)
-            .frame(maxWidth: .infinity)
-        }
-    }
-
     // MARK: 標頭
 
-    private func header(_ stock: StockSummary) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(stock.code).font(.headline.monospacedDigit()).foregroundStyle(.secondary)
-                Text(stock.market.title).font(.caption).foregroundStyle(.secondary)
-                if let industry = stock.industry { Text(industry).font(.caption).foregroundStyle(.secondary) }
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(Format.price(stock.close)).font(.system(size: 36, weight: .bold).monospacedDigit())
-                Text(Format.change(stock.change))
-                    .font(.title3.monospacedDigit())
-                    .foregroundStyle(changeColor(stock.change))
-            }
-            HStack(spacing: 16) {
-                metric("本益比", Format.number(stock.per))
-                metric("本淨比", Format.number(stock.pbr))
-                metric("殖利率", Format.percentNumber(stock.dividendYield))
-                metric("成交量", "\(Format.lots(stock.volume)) 張")
+    private func hero(_ stock: StockSummary) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            StockAvatar(stock: stock, size: 52)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(stock.name).font(.title2.weight(.bold))
+                    if stock.kind == .etf { KindBadge(kind: .etf) }
+                }
+                Text([stock.code, stock.market.title, stock.industry].compactMap { $0 }.joined(separator: " · "))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(Format.price(stock.close))
+                        .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
+                    ChangePill(change: stock.change, close: stock.close)
+                }
+                .padding(.top, 4)
             }
         }
+        .padding(.horizontal, 4)
     }
 
-    private func metric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.subheadline.monospacedDigit())
-        }
-    }
-
-    // MARK: 估值卡
+    // MARK: 估值
 
     private func valuationCard(_ stock: StockSummary) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("合理價").font(.headline)
                 Spacer()
                 LabelBadge(label: stock.valuation?.label)
             }
             if let valuation = stock.valuation {
-                ValuationBar(band: valuation.band, price: stock.close)
-                Text(valuation.discount >= 0
-                     ? "現價比合理價低 \(Format.percent(valuation.discount))"
-                     : "現價比合理價高 \(Format.percent(-valuation.discount))")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                ValuationGauge(band: valuation.band, price: stock.close)
+                HStack(spacing: 8) {
+                    Image(systemName: valuation.discount >= 0 ? "arrow.down.right" : "arrow.up.right")
+                    Text(valuation.discount >= 0
+                         ? "現價比合理價低 \(Format.percent(valuation.discount))"
+                         : "現價比合理價高 \(Format.percent(-valuation.discount))")
+                    Spacer()
+                    Text("\(valuation.methods.count) 種方法取中位數")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
+                .foregroundStyle(valuation.label.color)
                 if stock.kind == .etf {
                     Text("ETF 只用股利法估值。").font(.caption).foregroundStyle(.secondary)
                 }
@@ -122,106 +124,161 @@ struct StockDetailView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding()
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+        .card(padding: 18)
+    }
+
+    private func metrics(_ stock: StockSummary) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+            MetricTile(title: "本益比", value: Format.number(stock.per), symbol: "chart.bar")
+            MetricTile(title: "本淨比", value: Format.number(stock.pbr), symbol: "building.columns")
+            MetricTile(title: "殖利率", value: Format.percentNumber(stock.dividendYield), symbol: "percent")
+            MetricTile(title: "近 4 季 EPS", value: Format.number(stock.epsTTM), symbol: "dollarsign.circle")
+            MetricTile(title: "連續配息", value: stock.consecutiveDividendYears.map { "\($0) 年" } ?? "—", symbol: "calendar")
+            MetricTile(title: "成交量", value: "\(Format.lots(stock.volume)) 張", symbol: "arrow.left.arrow.right")
+        }
     }
 
     // MARK: EPS
 
-    private func epsSection(_ detail: StockDetail) -> some View {
+    private func epsCard(_ detail: StockDetail) -> some View {
         let quarters = Array(detail.quarterlyEPS.suffix(8))
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("EPS（單季）").font(.headline)
+        let annual = Array(detail.annualEPS.suffix(4))
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("每股盈餘").font(.headline)
                 Spacer()
-                if let ttm = ValuationEngine.ttmEPS(detail.quarterlyEPS) {
-                    Text("近 4 季合計 \(Format.number(ttm)) 元").font(.subheadline).foregroundStyle(.secondary)
-                }
+                Text("單季 · 元").font(.caption).foregroundStyle(.secondary)
             }
             if quarters.isEmpty {
                 Text("沒有 EPS 資料").foregroundStyle(.secondary)
             } else {
                 Chart(quarters, id: \.period) { quarter in
-                    BarMark(x: .value("季", quarter.period), y: .value("EPS", quarter.eps))
-                        .foregroundStyle(quarter.eps >= 0 ? Color.accentColor : Color.green)
-                        .annotation(position: quarter.eps >= 0 ? .top : .bottom) {
-                            Text(Format.number(quarter.eps)).font(.caption2).foregroundStyle(.secondary)
+                    BarMark(x: .value("季", shortQuarter(quarter.period)), y: .value("EPS", quarter.eps), width: .fixed(26))
+                        .cornerRadius(6)
+                        .foregroundStyle(quarter.eps >= 0 ? Theme.accent.gradient : Theme.down.gradient)
+                        .annotation(position: quarter.eps >= 0 ? .top : .bottom, spacing: 4) {
+                            Text(Format.number(quarter.eps))
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                 }
-                .chartYAxis { AxisMarks(position: .leading) }
-                .frame(height: 180)
-            }
-            let annual = Array(detail.annualEPS.suffix(5).reversed())
-            if !annual.isEmpty {
-                Grid(alignment: .trailing, horizontalSpacing: 20, verticalSpacing: 6) {
-                    GridRow {
-                        Text("年度").gridColumnAlignment(.leading)
-                        Text("EPS")
-                        Text("年增率")
+                .chartYAxis {
+                    AxisMarks(position: .leading) { _ in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
+                        AxisValueLabel()
                     }
-                    .font(.caption).foregroundStyle(.secondary)
+                }
+                .chartXAxis {
+                    AxisMarks { _ in AxisValueLabel() }
+                }
+                .frame(height: 190)
+            }
+            if !annual.isEmpty {
+                Divider()
+                HStack(spacing: 10) {
                     ForEach(Array(annual.enumerated()), id: \.offset) { index, item in
-                        let previous = index + 1 < annual.count ? annual[index + 1].eps : nil
-                        GridRow {
-                            Text(String(item.year)).gridColumnAlignment(.leading)
-                            Text(Format.number(item.eps))
-                            Text(previous.flatMap { $0 > 0 ? Format.percent((item.eps - $0) / $0) : nil } ?? "—")
+                        let previous = index > 0 ? annual[index - 1].eps : nil
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(String(item.year)) 全年").font(.caption).foregroundStyle(.secondary)
+                            Text(Format.number(item.eps)).font(.headline.monospacedDigit())
+                            if let previous, previous > 0 {
+                                let growth = (item.eps - previous) / previous
+                                Text("\(growth >= 0 ? "+" : "")\(Format.percent(growth))")
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(Theme.change(growth))
+                            } else {
+                                Text(" ").font(.caption)
+                            }
                         }
-                        .font(.subheadline.monospacedDigit())
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
         }
+        .card(padding: 18)
+    }
+
+    private func shortQuarter(_ period: String) -> String {
+        // "2026Q3" → "26Q3"
+        String(period.dropFirst(2))
     }
 
     // MARK: 股利
 
-    private func dividendSection(_ stock: StockSummary, _ detail: StockDetail) -> some View {
-        let years = Array(detail.dividends.suffix(10).reversed())
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("股利").font(.headline)
-            HStack(spacing: 16) {
-                metric("連續配息", stock.consecutiveDividendYears.map { "\($0) 年" } ?? "—")
-                metric("近 12 個月現金股利", Format.number(detail.cashDividendTTM))
-                metric("最近除權息日", detail.latestExDividendDate ?? "—")
+    private func dividendCard(_ stock: StockSummary, _ detail: StockDetail) -> some View {
+        let years = Array(detail.dividends.suffix(10))
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("股利").font(.headline)
+                Spacer()
+                Text("每年現金股利 · 元").font(.caption).foregroundStyle(.secondary)
             }
             if years.isEmpty {
                 Text("沒有配息紀錄").foregroundStyle(.secondary)
             } else {
-                Grid(alignment: .trailing, horizontalSpacing: 20, verticalSpacing: 6) {
-                    GridRow {
-                        Text("年度").gridColumnAlignment(.leading)
-                        Text("現金股利")
-                        Text("股票股利")
-                        Text("配息次數")
-                    }
-                    .font(.caption).foregroundStyle(.secondary)
-                    ForEach(years, id: \.year) { year in
-                        GridRow {
-                            Text(String(year.year)).gridColumnAlignment(.leading)
-                            Text(Format.number(year.cash, digits: 3))
-                            Text(year.stock > 0 ? Format.number(year.stock, digits: 3) : "—")
-                            Text("\(year.payments)")
+                Chart(years, id: \.year) { year in
+                    BarMark(x: .value("年", String(year.year)), y: .value("現金股利", year.cash), width: .fixed(26))
+                        .cornerRadius(6)
+                        .foregroundStyle(ValuationLabel.fairLow.color.gradient)
+                        .annotation(position: .top, spacing: 4) {
+                            Text(Format.number(year.cash))
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                        .font(.subheadline.monospacedDigit())
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading) { _ in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
+                        AxisValueLabel()
                     }
                 }
-                Text("依除權息日所在年份加總。").font(.caption2).foregroundStyle(.secondary)
+                .chartXAxis {
+                    AxisMarks { _ in AxisValueLabel() }
+                }
+                .frame(height: 170)
             }
+            Divider()
+            HStack(spacing: 10) {
+                summaryItem("近 12 個月", Format.number(detail.cashDividendTTM))
+                summaryItem("最近除權息", detail.latestExDividendDate ?? "—")
+                summaryItem("今年配息次數", years.last.map { "\($0.payments) 次" } ?? "—")
+            }
+            if years.contains(where: { $0.stock > 0 }) {
+                Text("另有股票股利：" + years.filter { $0.stock > 0 }
+                    .map { "\($0.year) 年 \(Format.number($0.stock, digits: 2)) 元" }
+                    .joined(separator: "、"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text("依除權息日所在年份加總。").font(.caption2).foregroundStyle(.tertiary)
         }
+        .card(padding: 18)
     }
 
-    // MARK: 估值方法明細
-
-    private func methodsSection(_ stock: StockSummary, _ detail: StockDetail) -> some View {
-        let methods: [ValuationMethod] = stock.kind == .etf ? [.dividend] : ValuationMethod.allCases
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("合理價怎麼算").font(.headline)
-            ForEach(methods, id: \.self) { method in
-                MethodRow(method: method, result: stock.valuation?.result(for: method), detail: detail)
-            }
-            Text("綜合合理價 = 各方法價位的中位數。").font(.caption).foregroundStyle(.secondary)
+    private func summaryItem(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.weight(.semibold).monospacedDigit())
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: 方法
+
+    private func methodsCard(_ stock: StockSummary, _ detail: StockDetail) -> some View {
+        let methods: [ValuationMethod] = stock.kind == .etf ? [.dividend] : ValuationMethod.allCases
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("合理價怎麼算").font(.headline).padding(.bottom, 8)
+            ForEach(Array(methods.enumerated()), id: \.element) { index, method in
+                MethodRow(method: method, result: stock.valuation?.result(for: method), detail: detail, price: stock.close)
+                if index < methods.count - 1 { Divider() }
+            }
+            Text("綜合合理價 = 各方法便宜 / 合理 / 昂貴價的中位數。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 8)
+        }
+        .card(padding: 18)
     }
 }
 
@@ -229,36 +286,67 @@ private struct MethodRow: View {
     var method: ValuationMethod
     var result: MethodResult?
     var detail: StockDetail
+    var price: Double
+    @State private var expanded = false
 
     var body: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 6) {
-                if let result {
-                    Text("\(method.basisTitle)：\(Format.number(result.basis, digits: 2)) 元")
-                    Text("\(method.multipleTitle)：\(Format.number(result.multiples.cheap)) / \(Format.number(result.multiples.fair)) / \(Format.number(result.multiples.expensive))")
-                    Text("價位 = \(method.basisTitle) × 倍數")
-                    if let note = result.note { Text(note).foregroundStyle(.orange) }
-                } else {
-                    Text(reason)
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.snappy) { expanded.toggle() }
+            } label: {
+                HStack {
+                    Text(method.title).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if let band = result?.band {
+                        Text("\(Format.price(band.cheap)) · \(Format.price(band.fair)) · \(Format.price(band.expensive))")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("不適用").font(.subheadline).foregroundStyle(.tertiary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
-                if let stats = stats {
-                    Text("歷史區間 \(stats.from) ～ \(stats.to)，共 \(stats.count) 個交易日，最低 \(Format.number(stats.min))、最高 \(Format.number(stats.max))")
-                        .foregroundStyle(.secondary)
-                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
             }
-            .font(.subheadline)
-            .padding(.top, 4)
-        } label: {
-            HStack {
-                Text(method.title)
-                Spacer()
-                if let band = result?.band {
-                    Text("\(Format.price(band.cheap)) / \(Format.price(band.fair)) / \(Format.price(band.expensive))")
-                        .font(.subheadline.monospacedDigit())
-                } else {
-                    Text("不適用").foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let result {
+                        formulaRow(method.basisTitle, "\(Format.number(result.basis)) 元")
+                        formulaRow(method.multipleTitle, "\(Format.number(result.multiples.cheap)) / \(Format.number(result.multiples.fair)) / \(Format.number(result.multiples.expensive))")
+                        Text("價位 = \(method.basisTitle) × 倍數")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let note = result.note {
+                            Label(note, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.orange)
+                        }
+                    } else {
+                        Text(reason).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let stats {
+                        Text("歷史 \(stats.from) ～ \(stats.to)，\(stats.count) 個交易日，區間 \(Format.number(stats.min)) ～ \(Format.number(stats.max))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.subtleFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.bottom, 10)
             }
+        }
+    }
+
+    private func formulaRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).font(.subheadline.weight(.medium).monospacedDigit())
         }
     }
 

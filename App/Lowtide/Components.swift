@@ -29,44 +29,78 @@ enum Format {
         return sign + value.formatted(.number.precision(.fractionLength(2)))
     }
 
+    static func changePercent(_ change: Double, close: Double) -> String {
+        let previous = close - change
+        guard previous > 0 else { return "" }
+        let ratio = change / previous
+        let sign = ratio > 0 ? "+" : ""
+        return sign + ratio.formatted(.percent.precision(.fractionLength(2)))
+    }
+
     /// 成交股數 → 張（1 張 = 1,000 股）。
     static func lots(_ shares: Double) -> String {
-        (shares / 1000).formatted(.number.precision(.fractionLength(0)))
+        (shares / 1000).formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))
+    }
+
+    /// 折價率的短句：「低於合理 12%」或「高於合理 8%」。
+    static func discount(_ value: Double?) -> String? {
+        guard let value else { return nil }
+        return value >= 0
+            ? "低於合理 \(percent(value, digits: 0))"
+            : "高於合理 \(percent(-value, digits: 0))"
     }
 }
 
-// MARK: - 顏色
+// MARK: - 小元件
 
-extension ValuationLabel {
-    var color: Color {
-        switch self {
-        case .cheap: return .blue
-        case .fairLow: return .teal
-        case .fairHigh: return .orange
-        case .expensive: return .red
-        }
-    }
-}
-
-/// 台股慣例：漲紅、跌綠。
-func changeColor(_ change: Double) -> Color {
-    if change > 0 { return .red }
-    if change < 0 { return .green }
-    return .secondary
-}
-
-// MARK: - 元件
-
+/// 估值標籤膠囊。
 struct LabelBadge: View {
     var label: ValuationLabel?
+    var compact = false
 
     var body: some View {
-        Text(label?.title ?? "無估值")
-            .font(.caption.weight(.semibold))
+        HStack(spacing: 4) {
+            if !compact, let label { Image(systemName: label.symbol).font(.caption2) }
+            Text(label?.title ?? "無估值")
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .foregroundStyle(label?.color ?? .secondary)
+        .background((label?.color ?? .secondary).opacity(0.13), in: Capsule())
+    }
+}
+
+/// 漲跌膠囊：紅底漲、綠底跌。
+struct ChangePill: View {
+    var change: Double
+    var close: Double
+    var showPercent = true
+
+    var body: some View {
+        Text(showPercent ? "\(Format.change(change))  \(Format.changePercent(change, close: close))" : Format.change(change))
+            .font(.caption.weight(.semibold).monospacedDigit())
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .foregroundStyle(label?.color ?? .secondary)
-            .background((label?.color ?? .secondary).opacity(0.14), in: Capsule())
+            .foregroundStyle(Theme.change(change))
+            .background(Theme.change(change).opacity(0.12), in: Capsule())
+    }
+}
+
+/// 圓形代號頭像，顏色依估值標籤。
+struct StockAvatar: View {
+    var stock: StockSummary
+    var size: CGFloat = 42
+
+    var body: some View {
+        let tint = stock.valuation?.label.color ?? .gray
+        ZStack {
+            Circle().fill(tint.opacity(0.15))
+            Text(String(stock.name.prefix(1)))
+                .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
+                .foregroundStyle(tint)
+        }
+        .frame(width: size, height: size)
     }
 }
 
@@ -75,99 +109,197 @@ struct KindBadge: View {
 
     var body: some View {
         Text(kind.title)
-            .font(.caption2.weight(.medium))
+            .font(.caption2.weight(.semibold))
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
-            .foregroundStyle(.secondary)
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.5)))
+            .foregroundStyle(Theme.accent)
+            .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
     }
 }
 
+/// 一列股票：頭像、名稱、價格、估值。用在卡片裡。
 struct StockRow: View {
     var stock: StockSummary
 
     var body: some View {
         HStack(spacing: 12) {
+            StockAvatar(stock: stock)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(stock.name).font(.body.weight(.medium))
+                    Text(stock.name).font(.body.weight(.semibold)).lineLimit(1)
                     if stock.kind == .etf { KindBadge(kind: .etf) }
                 }
-                Text(stock.code).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Text([stock.code, stock.industry].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 3) {
-                Text(Format.price(stock.close)).font(.body.monospacedDigit())
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(Format.price(stock.close)).font(.body.weight(.semibold).monospacedDigit())
                 Text(Format.change(stock.change))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(changeColor(stock.change))
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(Theme.change(stock.change))
             }
-            VStack(alignment: .trailing, spacing: 3) {
-                LabelBadge(label: stock.valuation?.label)
-                Text(discountText)
+            VStack(alignment: .trailing, spacing: 4) {
+                LabelBadge(label: stock.valuation?.label, compact: true)
+                Text(Format.discount(stock.valuation?.discount) ?? " ")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            .frame(minWidth: 76, alignment: .trailing)
+            .frame(width: 84, alignment: .trailing)
         }
-        .padding(.vertical, 2)
-    }
-
-    private var discountText: String {
-        guard let discount = stock.valuation?.discount else { return " " }
-        return discount >= 0 ? "低於合理 \(Format.percent(discount, digits: 0))" : "高於合理 \(Format.percent(-discount, digits: 0))"
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
     }
 }
 
-/// 一條價格軸：便宜 / 合理 / 昂貴三個區段，加上現價位置。
-struct ValuationBar: View {
+/// 一組股票列，放在同一張卡片裡，中間有分隔線。
+struct StockListCard: View {
+    var stocks: [StockSummary]
+    var emptyText = "沒有符合的股票"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if stocks.isEmpty {
+                Text(emptyText)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+            }
+            ForEach(Array(stocks.enumerated()), id: \.element.code) { index, stock in
+                NavigationLink(value: stock.code) {
+                    StockRow(stock: stock)
+                }
+                .buttonStyle(.plain)
+                if index < stocks.count - 1 {
+                    Divider().padding(.leading, 54)
+                }
+            }
+        }
+        .card(padding: 14)
+    }
+}
+
+/// 一個數字小方塊。
+struct MetricTile: View {
+    var title: String
+    var value: String
+    var symbol: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: symbol)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card(padding: 14)
+    }
+}
+
+/// 估值軌道：四段顏色，現價以圓點與氣泡標示。
+struct ValuationGauge: View {
     var band: ValuationBand
     var price: Double
 
-    private var lower: Double { min(band.cheap * 0.75, price * 0.95) }
-    private var upper: Double { max(band.expensive * 1.15, price * 1.05) }
+    private var lower: Double { min(band.cheap * 0.75, price * 0.92) }
+    private var upper: Double { max(band.expensive * 1.15, price * 1.08) }
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 10) {
             GeometryReader { geo in
                 let width = geo.size.width
-                let x = { (value: Double) in CGFloat((value - lower) / (upper - lower)) * width }
-                ZStack(alignment: .leading) {
-                    segment(from: lower, to: band.cheap, color: ValuationLabel.cheap.color, x: x)
-                    segment(from: band.cheap, to: band.fair, color: ValuationLabel.fairLow.color, x: x)
-                    segment(from: band.fair, to: band.expensive, color: ValuationLabel.fairHigh.color, x: x)
-                    segment(from: band.expensive, to: upper, color: ValuationLabel.expensive.color, x: x)
-                    VStack(spacing: 2) {
-                        Text("現價").font(.caption2.weight(.semibold))
-                        Rectangle().frame(width: 2, height: 22)
+                let x = { (value: Double) -> CGFloat in
+                    CGFloat((value - lower) / (upper - lower)) * width
+                }
+                let marker = min(max(x(price), 8), width - 8)
+                ZStack(alignment: .topLeading) {
+                    HStack(spacing: 3) {
+                        segment(.cheap, x(band.cheap) - x(lower))
+                        segment(.fairLow, x(band.fair) - x(band.cheap))
+                        segment(.fairHigh, x(band.expensive) - x(band.fair))
+                        segment(.expensive, x(upper) - x(band.expensive))
                     }
-                    .foregroundStyle(.primary)
-                    .position(x: min(max(x(price), 1), width - 1), y: 14)
+                    .frame(height: 10)
+                    .offset(y: 30)
+
+                    Text("現價 \(Format.price(price))")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .foregroundStyle(.white)
+                        .background(Color.primary.opacity(0.85), in: Capsule())
+                        .fixedSize()
+                        .position(x: min(max(marker, 50), width - 50), y: 11)
+
+                    Circle()
+                        .fill(Color.primary)
+                        .overlay(Circle().stroke(Theme.card, lineWidth: 3))
+                        .frame(width: 16, height: 16)
+                        .position(x: marker, y: 35)
                 }
             }
-            .frame(height: 30)
+            .frame(height: 44)
 
             HStack {
-                priceLabel("便宜", band.cheap, .cheap)
+                tick("便宜", band.cheap, .cheap, alignment: .leading)
                 Spacer()
-                priceLabel("合理", band.fair, .fairLow)
+                tick("合理", band.fair, .fairLow, alignment: .center)
                 Spacer()
-                priceLabel("昂貴", band.expensive, .expensive)
+                tick("昂貴", band.expensive, .expensive, alignment: .trailing)
             }
         }
     }
 
-    private func segment(from start: Double, to end: Double, color: Color, x: (Double) -> CGFloat) -> some View {
-        Rectangle()
-            .fill(color.opacity(0.75))
-            .frame(width: max(0, x(end) - x(start)), height: 8)
-            .offset(x: x(start), y: 10)
+    private func segment(_ label: ValuationLabel, _ width: CGFloat) -> some View {
+        Capsule().fill(label.color.opacity(0.85)).frame(width: max(width - 3, 2))
     }
 
-    private func priceLabel(_ title: String, _ value: Double, _ label: ValuationLabel) -> some View {
-        VStack(spacing: 2) {
+    private func tick(_ title: String, _ value: Double, _ label: ValuationLabel, alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 2) {
             Text(title).font(.caption).foregroundStyle(label.color)
-            Text(Format.price(value)).font(.subheadline.monospacedDigit().weight(.semibold))
+            Text(Format.price(value)).font(.headline.monospacedDigit())
+        }
+    }
+}
+
+/// 估值分布條：像資產配置圖，四段依檔數比例。
+struct DistributionBar: View {
+    var counts: [ValuationLabel: Int]
+
+    var body: some View {
+        let total = max(counts.values.reduce(0, +), 1)
+        VStack(alignment: .leading, spacing: 12) {
+            GeometryReader { geo in
+                HStack(spacing: 3) {
+                    ForEach(ValuationLabel.allCases, id: \.self) { label in
+                        let count = counts[label] ?? 0
+                        if count > 0 {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(label.color)
+                                .frame(width: max(geo.size.width * CGFloat(count) / CGFloat(total) - 3, 4))
+                        }
+                    }
+                }
+            }
+            .frame(height: 12)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
+                ForEach(ValuationLabel.allCases, id: \.self) { label in
+                    HStack(spacing: 6) {
+                        Circle().fill(label.color).frame(width: 8, height: 8)
+                        Text(label.title).font(.subheadline)
+                        Spacer()
+                        Text("\(counts[label] ?? 0) 檔")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                    }
+                }
+            }
         }
     }
 }
@@ -176,8 +308,11 @@ struct DataDateFooter: View {
     var date: String?
 
     var body: some View {
-        Text("資料日期 \(date ?? "—")・來源：證交所、櫃買中心、FinMind。僅為公式計算結果，不構成投資建議。")
+        Text("資料日期 \(date ?? "—") · 來源：證交所、櫃買中心、FinMind\n僅為公式計算結果，不構成投資建議。")
             .font(.caption2)
             .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
     }
 }

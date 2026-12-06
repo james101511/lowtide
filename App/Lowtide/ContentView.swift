@@ -6,15 +6,17 @@ struct ContentView: View {
 
     var body: some View {
         TabView {
-            SearchView()
-                .tabItem { Label("搜尋", systemImage: "magnifyingglass") }
+            OverviewView()
+                .tabItem { Label("總覽", systemImage: "chart.pie") }
             ScreenerView()
-                .tabItem { Label("篩選", systemImage: "line.3.horizontal.decrease.circle") }
+                .tabItem { Label("篩選", systemImage: "slider.horizontal.3") }
             WatchlistView()
                 .tabItem { Label("自選", systemImage: "star") }
             SettingsView()
                 .tabItem { Label("設定", systemImage: "gearshape") }
         }
+        .tint(Theme.accent)
+        .fontDesign(.rounded)
         .task { await store.refresh() }
         .sheet(isPresented: Binding(get: { !acceptedDisclaimer }, set: { _ in })) {
             DisclaimerSheet { acceptedDisclaimer = true }
@@ -27,21 +29,44 @@ struct DisclaimerSheet: View {
     var onAccept: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("使用前請先閱讀")
-                .font(.title2.bold())
+        VStack(alignment: .leading, spacing: 20) {
+            ZStack {
+                Circle().fill(Theme.accent.opacity(0.12))
+                Image(systemName: "water.waves")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+            .frame(width: 64, height: 64)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("歡迎使用 Lowtide")
+                    .font(.title2.bold())
+                Text("潮水退去，才看得到被低估的好公司。")
+                    .foregroundStyle(.secondary)
+            }
+
             Text(Disclaimer.text)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Spacer()
+                .padding(14)
+                .background(Theme.subtleFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            Spacer(minLength: 0)
+
             Button(action: onAccept) {
-                Text("我了解")
+                Text("我了解，開始使用")
+                    .font(.headline)
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
         }
-        .padding(24)
-        .frame(minWidth: 360, minHeight: 360)
+        .padding(28)
+        .frame(minWidth: 380, minHeight: 440)
+        .tint(Theme.accent)
+        .fontDesign(.rounded)
     }
 }
 
