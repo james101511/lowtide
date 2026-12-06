@@ -1,11 +1,11 @@
 {
   "date" : "2026-12-04",
-  "detailCount" : 140,
-  "generatedAt" : "2026-12-06T08:52:50Z",
+  "detailCount" : 2314,
+  "generatedAt" : "2026-12-06T09:15:03Z",
   "notes" : [
 
   ],
-  "refreshedThisRun" : 0,
+  "refreshedThisRun" : 300,
   "stockCount" : 2314,
-  "valuedCount" : 97
+  "valuedCount" : 2044
 }
