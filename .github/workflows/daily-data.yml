@@ -1,0 +1,51 @@
+name: Daily data
+
+on:
+  schedule:
+    # 週一到週五 09:30 UTC = 台灣時間 17:30（證交所、櫃買中心資料更新後）
+    - cron: "30 9 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      max_refresh:
+        description: "本次最多更新幾檔明細（每檔約呼叫 FinMind 3 次）"
+        default: "150"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-data
+  cancel-in-progress: false
+
+jobs:
+  batch:
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trust workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build
+        run: swift build -c release --product lowtide-batch
+
+      - name: Run batch
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          MAX_REFRESH: ${{ github.event.inputs.max_refresh || '150' }}
+        run: .build/release/lowtide-batch
+
+      - name: Commit data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "資料沒有變化"
+            exit 0
+          fi
+          git commit -m "data: $(grep -m1 '"date"' data/meta.json | cut -d'"' -f4)"
+          git pull --rebase
+          git push
