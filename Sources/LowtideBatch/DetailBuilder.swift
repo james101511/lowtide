@@ -66,6 +66,7 @@ enum DetailBuilder {
         dividends: [OfficialHistory.DividendRecord],
         quarterlyEPS: [QuarterEPS],
         epsUpdatedAt: String?,
+        monthlyRevenue: [MonthRevenue]? = nil,
         benchmark: (name: String, series: [(date: String, point: IndexBuilder.Point)])? = nil
     ) -> StockDetail {
         let splits = kind == .etf ? detectSplits(etfSeries) : []
@@ -125,7 +126,8 @@ enum DetailBuilder {
             benchmark: benchmark?.name,
             monthly: monthly,
             adjustmentNote: note,
-            epsUpdatedAt: epsUpdatedAt
+            epsUpdatedAt: epsUpdatedAt,
+            monthlyRevenue: monthlyRevenue
         )
     }
 
@@ -210,7 +212,8 @@ enum DetailBuilder {
     /// 財報日期 → 季別：03-31 → Q1 … 12-31 → Q4。保留最近 12 季。
     static func quarterlyEPS(_ rows: [FinMindClient.StatementRow]) -> [QuarterEPS] {
         var byPeriod: [String: Double] = [:]
-        for row in rows where row.type == "EPS" {
+        var revenueByPeriod: [String: Double] = [:]
+        for row in rows where row.type == "EPS" || row.type == "Revenue" {
             guard let value = row.value, row.date.count >= 7 else { continue }
             let year = row.date.prefix(4)
             let quarter: String
@@ -221,13 +224,27 @@ enum DetailBuilder {
             case "12": quarter = "Q4"
             default: continue
             }
-            byPeriod["\(year)\(quarter)"] = value
+            if row.type == "EPS" {
+                byPeriod["\(year)\(quarter)"] = value
+            } else {
+                revenueByPeriod["\(year)\(quarter)"] = value
+            }
         }
         return byPeriod
-            .map { QuarterEPS(period: $0.key, eps: roundTo($0.value)) }
+            .map { QuarterEPS(period: $0.key, eps: roundTo($0.value), revenue: revenueByPeriod[$0.key]) }
             .sorted { $0.period < $1.period }
             .suffix(12)
             .map { $0 }
+    }
+
+    /// FinMind 月營收 → 近 24 個月，由舊到新。
+    static func monthlyRevenue(_ rows: [FinMindClient.MonthRevenueRow]) -> [MonthRevenue] {
+        var byMonth: [String: Double] = [:]
+        for row in rows {
+            guard let year = row.revenue_year, let month = row.revenue_month, let revenue = row.revenue, revenue > 0 else { continue }
+            byMonth["\(year)-\(month < 10 ? "0" : "")\(month)"] = revenue
+        }
+        return byMonth.map { MonthRevenue(month: $0.key, revenue: $0.value) }.sorted { $0.month < $1.month }.suffix(24).map { $0 }
     }
 
     /// 每月最後一個取樣的本益比與本淨比。

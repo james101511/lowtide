@@ -7,7 +7,7 @@ import LowtideCore
 /// 2. 補齊 5 年歷史：每週取一個交易日的全市場本益比、本淨比、殖利率與 ETF 收盤價，
 ///    存到 `data/history/`。第一次約 260 週，之後每週只多 1 週。
 /// 3. 除權息：每年一次呼叫，今年與去年每次重抓。
-/// 4. EPS（只用於個股頁圖表）：從 FinMind 每次更新最多 `MAX_REFRESH` 檔，每檔 1 次呼叫。
+/// 4. 季 EPS、季營收、月營收（個股頁圖表與預估殖利率法）：從 FinMind 每次更新最多 `MAX_REFRESH` 檔，每檔 2 次呼叫。
 /// 5. 用歷史組出每一檔的明細與合理價，寫出 `stocks.json`、`meta.json`、`stocks/<代號>.json`。
 ///
 /// 環境變數：
@@ -170,13 +170,16 @@ struct Runner {
 
         // 4. EPS（顯示用）
         let existing = store.loadDetails()
-        var eps: [String: (quarters: [QuarterEPS], updatedAt: String?)] = existing.mapValues { ($0.quarterlyEPS, $0.epsUpdatedAt) }
+        var eps: [String: (quarters: [QuarterEPS], updatedAt: String?, months: [MonthRevenue]?)] = existing.mapValues {
+            ($0.quarterlyEPS, $0.epsUpdatedAt, $0.monthlyRevenue)
+        }
         let epsQueue = epsRefreshQueue(quotes: quotes, existing: existing, today: today)
         var refreshed = 0
         for quote in epsQueue {
             do {
                 let rows = try await finMind.statements(quote.code, since: TaipeiDate.string(daysBefore: 3 * 365 + 1, from: now))
-                eps[quote.code] = (DetailBuilder.quarterlyEPS(rows), today)
+                let months = try await finMind.monthRevenue(quote.code, since: TaipeiDate.string(daysBefore: 26 * 31, from: now))
+                eps[quote.code] = (DetailBuilder.quarterlyEPS(rows), today, DetailBuilder.monthlyRevenue(months))
                 refreshed += 1
                 if refreshed % 50 == 0 { log("  EPS 已更新 \(refreshed) / \(epsQueue.count)") }
             } catch FinMindError.quota(let message) {
@@ -202,6 +205,7 @@ struct Runner {
                 dividends: dividendHistory[quote.code] ?? [],
                 quarterlyEPS: eps[quote.code]?.quarters ?? [],
                 epsUpdatedAt: eps[quote.code]?.updatedAt,
+                monthlyRevenue: eps[quote.code]?.months,
                 benchmark: benchmarkHistory
             )
             if hasChanged(detail, from: existing[quote.code]) {
@@ -241,9 +245,12 @@ struct Runner {
     func epsRefreshQueue(quotes: [DailyQuote], existing: [String: StockDetail], today: String) -> [DailyQuote] {
         let stocks = quotes.filter { $0.kind == .stock }
         let priority = config.priorityCodes.compactMap { code in stocks.first { $0.code == code } }
-        let never = stocks.filter { existing[$0.code]?.epsUpdatedAt == nil }.sorted { $0.volume > $1.volume }
+        // 沒抓過、或還沒有營收資料（預估殖利率法需要）的優先。
+        let never = stocks
+            .filter { existing[$0.code]?.epsUpdatedAt == nil || existing[$0.code]?.monthlyRevenue == nil }
+            .sorted { $0.volume > $1.volume }
         let stale = stocks
-            .compactMap { quote in existing[quote.code]?.epsUpdatedAt.map { (quote, $0) } }
+            .compactMap { quote in existing[quote.code].flatMap { $0.monthlyRevenue == nil ? nil : $0.epsUpdatedAt }.map { (quote, $0) } }
             .filter { $0.1 < TaipeiDate.shift(today, days: -30) }
             .sorted { $0.1 < $1.1 }
             .map(\.0)
@@ -264,7 +271,7 @@ struct Runner {
         let dps = ratio?.dividendPerShare ?? ratio?.dividendYield.map { $0 * quote.close / 100 }
         let valuation = ValuationEngine.evaluate(
             kind: quote.kind, close: quote.close, perToday: per, pbrToday: pbr,
-            dividendPerShareToday: dps, detail: detail, referenceYear: referenceYear
+            dividendPerShareToday: dps, detail: detail, referenceYear: referenceYear, industry: industry
         )?.rounded()
         let eps = per.map { quote.close / $0 } ?? ValuationEngine.ttmEPS(detail.quarterlyEPS)
 

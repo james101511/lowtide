@@ -46,12 +46,14 @@ public struct ValuationBand: Codable, Hashable, Sendable {
 public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
     case per
     case dividend
+    case forwardYield
     case pbr
 
     public var title: String {
         switch self {
         case .per: return "本益比法"
         case .dividend: return "股利法"
+        case .forwardYield: return "預估殖利率法"
         case .pbr: return "本淨比法"
         }
     }
@@ -61,6 +63,7 @@ public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
         switch self {
         case .per: return "近 4 季 EPS（收盤價 ÷ 本益比）"
         case .dividend: return "最近一年現金股利（上限為近 3 年平均 × 1.3）"
+        case .forwardYield: return "預估股利（預估 EPS × 配發率）"
         case .pbr: return "每股淨值"
         }
     }
@@ -69,7 +72,7 @@ public enum ValuationMethod: String, Codable, Sendable, CaseIterable {
     public var multipleTitle: String {
         switch self {
         case .per: return "近 5 年本益比（25 / 50 / 75 百分位，每週取樣）"
-        case .dividend: return "倍數（100 ÷ 近 5 年殖利率 75 / 50 / 25 百分位）"
+        case .dividend, .forwardYield: return "倍數（100 ÷ 近 5 年殖利率 75 / 50 / 25 百分位）"
         case .pbr: return "近 5 年本淨比（25 / 50 / 75 百分位，每週取樣）"
         }
     }
@@ -237,10 +240,13 @@ public struct QuarterEPS: Codable, Hashable, Sendable {
     public var period: String
     /// 單季 EPS（元）。
     public var eps: Double
+    /// 單季營收（元）。
+    public var revenue: Double?
 
-    public init(period: String, eps: Double) {
+    public init(period: String, eps: Double, revenue: Double? = nil) {
         self.period = period
         self.eps = eps
+        self.revenue = revenue
     }
 
     public var year: Int? { Int(period.prefix(4)) }
@@ -261,6 +267,19 @@ public struct DividendYear: Codable, Hashable, Sendable {
         self.cash = cash
         self.stock = stock
         self.payments = payments
+    }
+}
+
+/// 月營收。
+public struct MonthRevenue: Codable, Hashable, Sendable {
+    /// yyyy-MM
+    public var month: String
+    /// 營收（元）
+    public var revenue: Double
+
+    public init(month: String, revenue: Double) {
+        self.month = month
+        self.revenue = revenue
     }
 }
 
@@ -328,6 +347,8 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var adjustmentNote: String?
     /// EPS 最後更新日期（EPS 只用於顯示，逐檔慢慢補）。
     public var epsUpdatedAt: String?
+    /// 近 24 個月營收，由舊到新（預估殖利率法用）。
+    public var monthlyRevenue: [MonthRevenue]?
     /// 明細格式版本；舊版會在下次批次優先重新回補。
     public var schemaVersion: Int?
 
@@ -339,7 +360,8 @@ public struct StockDetail: Codable, Hashable, Sendable {
         latestExDividendDate: String?, perStats: RatioStats?, pbrStats: RatioStats?,
         yieldStats: RatioStats? = nil, roeStats: RatioStats? = nil, benchmark: String? = nil,
         monthly: [MonthlyRatio], adjustmentNote: String? = nil,
-        epsUpdatedAt: String? = nil, schemaVersion: Int? = StockDetail.currentSchemaVersion
+        epsUpdatedAt: String? = nil, monthlyRevenue: [MonthRevenue]? = nil,
+        schemaVersion: Int? = StockDetail.currentSchemaVersion
     ) {
         self.code = code
         self.name = name
@@ -357,6 +379,7 @@ public struct StockDetail: Codable, Hashable, Sendable {
         self.monthly = monthly
         self.adjustmentNote = adjustmentNote
         self.epsUpdatedAt = epsUpdatedAt
+        self.monthlyRevenue = monthlyRevenue
         self.schemaVersion = schemaVersion
     }
 

@@ -43,6 +43,16 @@ struct FinMindClient {
         try await request("TaiwanStockInfo", stockID: nil, start: nil)
     }
 
+    struct MonthRevenueRow: Decodable {
+        var revenue: Double?
+        var revenue_month: Int?
+        var revenue_year: Int?
+    }
+
+    func monthRevenue(_ code: String, since start: String) async throws -> [MonthRevenueRow] {
+        try await request("TaiwanStockMonthRevenue", stockID: code, start: start)
+    }
+
     func statements(_ code: String, since start: String) async throws -> [StatementRow] {
         try await request("TaiwanStockFinancialStatements", stockID: code, start: start)
     }

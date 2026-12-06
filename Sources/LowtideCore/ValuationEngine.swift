@@ -108,6 +108,58 @@ public enum ValuationEngine {
         return (limit, "近 12 個月配息明顯高於過去，以近 \(recent.count) 年平均的 \(cap) 倍計算")
     }
 
+    /// 預估殖利率法的推算過程。
+    public struct ForwardDividend: Equatable, Sendable {
+        /// 近 4 季 EPS
+        public var trailingEPS: Double
+        /// 近 3 個月營收 ÷ 去年同期
+        public var revenueGrowth: Double
+        /// 預估 EPS = 近 4 季 EPS × 營收成長
+        public var forwardEPS: Double
+        /// 配發率：今年配的現金股利 ÷ 去年 EPS（近幾年平均）
+        public var payout: Double
+        /// 預估股利 = 預估 EPS × 配發率
+        public var dividend: Double
+    }
+
+    /// 用「營收 → EPS → 配發率」推估明年可配的現金股利。資料不足時回傳 nil。
+    public static func forwardDividend(detail: StockDetail, referenceYear: Int) -> ForwardDividend? {
+        let quarters = Array(detail.quarterlyEPS.suffix(4))
+        guard quarters.count == 4 else { return nil }
+        let trailingEPS = quarters.reduce(0) { $0 + $1.eps }
+        guard trailingEPS > 0 else { return nil }
+
+        // 營收成長：近 3 個月 ÷ 去年同 3 個月（同月份比較，避開淡旺季）。
+        let months = detail.monthlyRevenue ?? []
+        let byMonth = Dictionary(months.map { ($0.month, $0.revenue) }, uniquingKeysWith: { _, last in last })
+        let recent = months.suffix(3)
+        guard recent.count == 3 else { return nil }
+        var current = 0.0, previous = 0.0
+        for month in recent {
+            guard let year = Int(month.month.prefix(4)),
+                  let last = byMonth["\(year - 1)\(month.month.dropFirst(4))"], last > 0 else { return nil }
+            current += month.revenue
+            previous += last
+        }
+        guard previous > 0 else { return nil }
+        let growth = Swift.min(Swift.max(current / previous, 0.5), 2.0)
+
+        // 配發率：第 Y 年配的現金股利 ÷ 第 Y−1 年全年 EPS，取近幾年平均。
+        let cashByYear = Dictionary(detail.dividends.map { ($0.year, $0.cash) }, uniquingKeysWith: +)
+        let ratios = detail.annualEPS.compactMap { item -> Double? in
+            guard item.eps > 0, let cash = cashByYear[item.year + 1], cash > 0, item.year + 1 < referenceYear + 1 else { return nil }
+            return cash / item.eps
+        }
+        guard !ratios.isEmpty else { return nil }
+        let payout = Swift.min(ratios.reduce(0, +) / Double(ratios.count), 1.0)
+
+        let forwardEPS = trailingEPS * growth
+        return ForwardDividend(
+            trailingEPS: trailingEPS, revenueGrowth: growth, forwardEPS: forwardEPS,
+            payout: payout, dividend: forwardEPS * payout
+        )
+    }
+
     /// 從去年往回數，連續有配現金股利的年數。
     public static func consecutiveDividendYears(_ dividends: [DividendYear], referenceYear: Int) -> Int {
         let cashByYear = Dictionary(dividends.map { ($0.year, $0.cash) }, uniquingKeysWith: +)
@@ -151,6 +203,7 @@ public enum ValuationEngine {
         dividendPerShareToday: Double? = nil,
         detail: StockDetail,
         referenceYear: Int,
+        industry: String? = nil,
         params: ValuationParameters = .standard
     ) -> Valuation? {
         guard close > 0 else { return nil }
@@ -186,6 +239,23 @@ public enum ValuationEngine {
                 .compactMap { $0 }
                 .joined(separator: "；")
             results.append(MethodResult(method: .dividend, basis: basis.value, multiples: multiples, band: multiples.scaled(by: basis.value), note: note))
+        }
+
+        // 預估殖利率法：營收 → 預估 EPS → × 配發率 → 預估股利 ÷ 自己的殖利率歷史。
+        // 金融業的營收含投資損益、波動很大，不適合用營收推估 EPS。
+        let isFinancial = industry?.contains("金融") == true
+        if kind == .stock, !isFinancial,
+           let forward = forwardDividend(detail: detail, referenceYear: referenceYear), forward.dividend > 0,
+           let yields = detail.yieldStats, yields.count >= params.minRatioSamples,
+           yields.p25 > 0, yields.p75 / yields.p25 <= params.maxPERSpread {
+            let multiples = ValuationBand(cheap: 100 / yields.p75, fair: 100 / yields.p50, expensive: 100 / yields.p25)
+            let growthText = "\(((forward.revenueGrowth - 1) * 1000).rounded() / 10)%"
+            let note = "預估 EPS \((forward.forwardEPS * 100).rounded() / 100)（近 4 季 \((forward.trailingEPS * 100).rounded() / 100) × 近 3 個月營收年增 \(growthText)）"
+                + "；配發率 \((forward.payout * 1000).rounded() / 10)%"
+            results.append(MethodResult(
+                method: .forwardYield, basis: forward.dividend, multiples: multiples,
+                band: multiples.scaled(by: forward.dividend), note: note
+            ))
         }
 
         // 本淨比法。

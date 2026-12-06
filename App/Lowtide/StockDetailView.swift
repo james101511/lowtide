@@ -386,7 +386,7 @@ private struct MethodRow: View {
         switch method {
         case .per: return detail.perStats
         case .pbr: return detail.pbrStats
-        case .dividend: return nil
+        case .dividend, .forwardYield: return nil
         }
     }
 
@@ -394,6 +394,7 @@ private struct MethodRow: View {
         switch method {
         case .per: return "近 4 季 EPS 小於等於 0 或太小（本益比超過 100）、本益比歷史波動太大（景氣循環股）或不足，不計算。"
         case .dividend: return "近 5 年有 2 年以上沒配息、近 12 個月沒配息，或殖利率歷史不足（ETF：尚無完整年度配息），不計算。"
+        case .forwardYield: return "需要近 4 季 EPS、去年同期月營收與配息紀錄；EPS 與營收會由每日批次陸續補上，虧損或沒配息則不計算。"
         case .pbr: return "缺少本淨比或歷史不足，不計算。"
         }
     }

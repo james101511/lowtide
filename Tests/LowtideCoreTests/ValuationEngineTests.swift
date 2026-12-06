@@ -228,6 +228,43 @@ final class ValuationEngineTests: XCTestCase {
         XCTAssertNotNil(valuation.warning)
     }
 
+    func testForwardDividendFromRevenueEPSAndPayout() throws {
+        // 2025 全年 EPS 4（每季 1），2026 已配 3 元 → 配發率 75%
+        // 近 4 季 EPS 4；近 3 個月營收比去年同期多 20% → 預估 EPS 4.8 → 預估股利 3.6
+        let quarters = ["2025Q1", "2025Q2", "2025Q3", "2025Q4"].map { QuarterEPS(period: $0, eps: 1, revenue: 100) }
+        let months = (1...12).map { MonthRevenue(month: String(format: "2025-%02d", $0), revenue: 10) }
+            + (1...3).map { MonthRevenue(month: String(format: "2026-%02d", $0), revenue: 12) }
+        let d = StockDetail(
+            code: "2618", name: "測試", kind: .stock, updatedAt: "", quarterlyEPS: quarters,
+            dividends: [DividendYear(year: 2026, cash: 3, stock: 0, payments: 1)], cashDividendTTM: 3,
+            latestExDividendDate: nil, perStats: nil, pbrStats: nil, yieldStats: stats(4, 6, 8), monthly: [],
+            monthlyRevenue: months
+        )
+        let forward = try XCTUnwrap(ValuationEngine.forwardDividend(detail: d, referenceYear: 2026))
+        XCTAssertEqual(forward.revenueGrowth, 1.2, accuracy: 1e-9)
+        XCTAssertEqual(forward.forwardEPS, 4.8, accuracy: 1e-9)
+        XCTAssertEqual(forward.payout, 0.75, accuracy: 1e-9)
+        XCTAssertEqual(forward.dividend, 3.6, accuracy: 1e-9)
+
+        // 價位 = 3.6 ÷ 殖利率 8% / 6% / 4% = 45 / 60 / 90
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 55, pbrToday: nil, detail: d, referenceYear: 2026))
+        let result = try XCTUnwrap(valuation.result(for: .forwardYield))
+        XCTAssertEqual(result.band.cheap, 45, accuracy: 1e-9)
+        XCTAssertEqual(result.band.fair, 60, accuracy: 1e-9)
+        XCTAssertEqual(result.band.expensive, 90, accuracy: 1e-9)
+    }
+
+    func testForwardDividendNeedsLastYearRevenue() {
+        let quarters = ["2025Q1", "2025Q2", "2025Q3", "2025Q4"].map { QuarterEPS(period: $0, eps: 1) }
+        let d = StockDetail(
+            code: "1", name: "x", kind: .stock, updatedAt: "", quarterlyEPS: quarters,
+            dividends: [DividendYear(year: 2026, cash: 3, stock: 0, payments: 1)], cashDividendTTM: 3,
+            latestExDividendDate: nil, perStats: nil, pbrStats: nil, monthly: [],
+            monthlyRevenue: [MonthRevenue(month: "2026-01", revenue: 1), MonthRevenue(month: "2026-02", revenue: 1), MonthRevenue(month: "2026-03", revenue: 1)]
+        )
+        XCTAssertNil(ValuationEngine.forwardDividend(detail: d, referenceYear: 2026))
+    }
+
     func testAnnualEPSNeedsFullYear() {
         let quarters = [
             QuarterEPS(period: "2024Q1", eps: 1), QuarterEPS(period: "2024Q2", eps: 1),
