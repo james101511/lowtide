@@ -111,9 +111,35 @@ struct Runner {
         let dates = history.ratioDates().filter { $0 >= cutoff }
         var ratioHistory: [String: [(date: String, point: OfficialHistory.RatioPoint)]] = [:]
         var etfHistory: [String: [(date: String, close: Double)]] = [:]
+        var ratiosByDate: [String: [String: OfficialHistory.RatioPoint]] = [:]
         for date in dates {
-            for (code, point) in history.ratios(on: date) { ratioHistory[code, default: []].append((date, point)) }
+            let ratios = history.ratios(on: date)
+            ratiosByDate[date] = ratios
+            for (code, point) in ratios { ratioHistory[code, default: []].append((date, point)) }
             for (code, close) in history.etfCloses(on: date) { etfHistory[code, default: []].append((date, close)) }
+        }
+
+        // 大盤型 ETF 用的成分股加權本益比、本淨比（歷史 + 今天）。
+        var benchmarkSeries: [IndexBuilder.Benchmark: [(date: String, point: IndexBuilder.Point)]] = [:]
+        var benchmarkToday: [IndexBuilder.Benchmark: IndexBuilder.Point] = [:]
+        do {
+            let shares = try await OfficialSources.fetchShares()
+            let todayCloses = Dictionary(quotes.map { ($0.code, $0.close) }, uniquingKeysWith: { first, _ in first })
+            let todayRatios = ratios.mapValues { OfficialHistory.RatioPoint(per: $0.per, pbr: $0.pbr) }
+            for benchmark in IndexBuilder.Benchmark.allCases {
+                benchmarkSeries[benchmark] = dates.compactMap { date in
+                    guard let points = ratiosByDate[date] else { return nil }
+                    let closes = points.compactMapValues(\.impliedClose)
+                    let point = IndexBuilder.compute(benchmark, ratios: points, closes: closes, shares: shares)
+                    return point.per == nil && point.pbr == nil ? nil : (date, point)
+                }
+                benchmarkToday[benchmark] = IndexBuilder.compute(benchmark, ratios: todayRatios, closes: todayCloses, shares: shares)
+                let today = benchmarkToday[benchmark]
+                log("\(benchmark.rawValue)：今日本益比 \(today?.per.map { String(roundTo($0)) } ?? "—")、本淨比 \(today?.pbr.map { String(roundTo($0)) } ?? "—")，歷史 \(benchmarkSeries[benchmark]?.count ?? 0) 週")
+            }
+        } catch {
+            notes.append("成分股資料更新失敗，大盤型 ETF 只用股利法：\(error)")
+            log("⚠️ 成分股資料更新失敗：\(error)")
         }
         var dividendHistory: [String: [OfficialHistory.DividendRecord]] = [:]
         for year in history.dividendYears() {
@@ -167,20 +193,28 @@ struct Runner {
         var written = 0
         var summaries: [StockSummary] = []
         for quote in quotes {
+            let benchmark = quote.kind == .etf ? IndexBuilder.Benchmark.match(code: quote.code, name: quote.name) : nil
+            let benchmarkHistory = benchmark.flatMap { b in benchmarkSeries[b].map { (name: b.rawValue, series: $0) } }
             let detail = DetailBuilder.build(
                 code: quote.code, name: quote.name, kind: quote.kind, today: today,
                 ratioSeries: ratioHistory[quote.code] ?? [],
                 etfSeries: quote.kind == .etf ? (etfHistory[quote.code] ?? []) : [],
                 dividends: dividendHistory[quote.code] ?? [],
                 quarterlyEPS: eps[quote.code]?.quarters ?? [],
-                epsUpdatedAt: eps[quote.code]?.updatedAt
+                epsUpdatedAt: eps[quote.code]?.updatedAt,
+                benchmark: benchmarkHistory
             )
             if hasChanged(detail, from: existing[quote.code]) {
                 try store.save(detail)
                 written += 1
             }
+            // 大盤型 ETF 的「今日本益比、本淨比」用成分股加權值。
+            var ratio = ratios[quote.code]
+            if let benchmark, benchmarkHistory != nil, let today = benchmarkToday[benchmark] {
+                ratio = DailyRatio(per: today.per.map { roundTo($0) }, pbr: today.pbr.map { roundTo($0) }, dividendYield: ratio?.dividendYield)
+            }
             summaries.append(summary(
-                for: quote, ratio: ratios[quote.code], detail: detail,
+                for: quote, ratio: ratio, detail: detail,
                 industry: industries[quote.code], referenceYear: referenceYear
             ))
         }

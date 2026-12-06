@@ -83,6 +83,18 @@ enum OfficialSources {
         return ratios
     }
 
+    static let twseCompanies = URL(string: "https://openapi.twse.com.tw/v1/opendata/t187ap03_L")!
+
+    /// 上市公司已發行普通股數，用來算市值、組出台灣 50 等成分股。
+    static func fetchShares() async throws -> [String: Double] {
+        var shares: [String: Double] = [:]
+        for row in try await rows(twseCompanies) {
+            guard let code = row["公司代號"], let count = number(row["已發行普通股數或TDR原股發行股數"]), count > 0 else { continue }
+            shares[code] = count
+        }
+        return shares
+    }
+
     private static func rows(_ url: URL) async throws -> [[String: String]] {
         let data = try await HTTP.get(url, retries: 2)
         return try JSONDecoder().decode([[String: String]].self, from: data)

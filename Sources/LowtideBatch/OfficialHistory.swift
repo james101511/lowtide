@@ -14,6 +14,15 @@ enum OfficialHistory {
         var yield: Double?
         /// 每股現金股利（最近股利年度）
         var dps: Double?
+        /// 收盤價（證交所才有；舊的取樣沒有時，用每股股利 ÷ 殖利率反推）
+        var close: Double? = nil
+
+        /// 收盤價；沒有記錄時用每股股利 ÷ 殖利率反推。
+        var impliedClose: Double? {
+            if let close { return close }
+            guard let dps, let yield, yield > 0 else { return nil }
+            return dps / yield * 100
+        }
     }
 
     /// 一筆除權息紀錄。
@@ -46,7 +55,8 @@ enum OfficialHistory {
                 per: positive(number(row[5])),
                 pbr: positive(number(row[6])),
                 yield: positive(yield),
-                dps: positive(yield.flatMap { y in close.map { y * $0 / 100 } })
+                dps: positive(yield.flatMap { y in close.map { y * $0 / 100 } }),
+                close: positive(close)
             )
         }
         return result

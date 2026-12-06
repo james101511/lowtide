@@ -30,6 +30,8 @@ struct ScreenerCriteria: Equatable {
     var maxPER: Double = 0
     var maxPBR: Double = 0
     var minConsecutiveYears: Int = 0
+    /// 排除看似便宜但獲利衰退的股票（價值陷阱）。
+    var excludeValueTraps = true
     var sort: Sort = .discount
 
     static let highYield = ScreenerCriteria(scope: .all, minYield: 5, minConsecutiveYears: 5, sort: .yield)
@@ -45,6 +47,7 @@ struct ScreenerCriteria: Equatable {
         }
         if value != .any {
             guard let valuation = stock.valuation, valuation.isConclusive else { return false }
+            if excludeValueTraps, valuation.warning != nil { return false }
             let band = valuation.band
             switch value {
             case .any: break
@@ -178,6 +181,14 @@ struct ScreenerView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+
+            Toggle(isOn: $criteria.excludeValueTraps) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("排除價值陷阱").font(.subheadline)
+                    Text("看似便宜但 ROE 明顯下滑或虧損的股票").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .tint(Theme.accent)
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
                 FilterChip(title: "估值", selection: $criteria.value, active: criteria.value != .any,

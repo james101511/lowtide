@@ -65,7 +65,8 @@ enum DetailBuilder {
         etfSeries: [(date: String, close: Double)],
         dividends: [OfficialHistory.DividendRecord],
         quarterlyEPS: [QuarterEPS],
-        epsUpdatedAt: String?
+        epsUpdatedAt: String?,
+        benchmark: (name: String, series: [(date: String, point: IndexBuilder.Point)])? = nil
     ) -> StockDetail {
         let splits = kind == .etf ? detectSplits(etfSeries) : []
         let events = dividendEvents(dividends, splits: splits)
@@ -74,6 +75,7 @@ enum DetailBuilder {
         var perStats: RatioStats?
         var pbrStats: RatioStats?
         var yieldStats: RatioStats?
+        var roeStats: RatioStats?
         var monthly: [MonthlyRatio] = []
 
         if kind == .stock {
@@ -82,10 +84,25 @@ enum DetailBuilder {
             perStats = ValuationEngine.stats(ratioSeries.compactMap(\.point.per), from: from, to: to)
             pbrStats = ValuationEngine.stats(ratioSeries.compactMap(\.point.pbr), from: from, to: to)
             yieldStats = ValuationEngine.stats(ratioSeries.compactMap(\.point.yield), from: from, to: to)
+            // ROE = 本淨比 ÷ 本益比（= 盈餘 ÷ 淨值），只取有獲利的取樣。
+            roeStats = ValuationEngine.stats(
+                ratioSeries.compactMap { item in
+                    guard let per = item.point.per, per > 0, let pbr = item.point.pbr, pbr > 0 else { return nil }
+                    return pbr / per * 100
+                },
+                from: from, to: to
+            )
             monthly = monthlyRatios(ratioSeries)
         } else {
             let series = trailingYields(prices: etfSeries, events: events, splits: splits)
             yieldStats = ValuationEngine.stats(series.map(\.yield), from: series.first?.date ?? today, to: series.last?.date ?? today)
+            if let benchmark {
+                let from = benchmark.series.first?.date ?? today
+                let to = benchmark.series.last?.date ?? today
+                perStats = ValuationEngine.stats(benchmark.series.compactMap(\.point.per), from: from, to: to)
+                pbrStats = ValuationEngine.stats(benchmark.series.compactMap(\.point.pbr), from: from, to: to)
+                monthly = monthlyRatios(benchmark.series.map { ($0.date, OfficialHistory.RatioPoint(per: $0.point.per, pbr: $0.point.pbr)) })
+            }
         }
 
         let note = splits.isEmpty ? nil : "歷史股利已依股票分割調整（" + splits
@@ -104,6 +121,8 @@ enum DetailBuilder {
             perStats: perStats.map(rounded),
             pbrStats: pbrStats.map(rounded),
             yieldStats: yieldStats.map(rounded),
+            roeStats: roeStats.map(rounded),
+            benchmark: benchmark?.name,
             monthly: monthly,
             adjustmentNote: note,
             epsUpdatedAt: epsUpdatedAt
@@ -248,7 +267,8 @@ extension Valuation {
             band: r(self.band),
             label: label,
             discount: roundTo(discount, 4),
-            spread: spread.map { roundTo($0) }
+            spread: spread.map { roundTo($0) },
+            warning: warning
         )
     }
 }

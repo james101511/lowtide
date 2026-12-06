@@ -24,7 +24,7 @@ struct HistoryStore {
         guard let raw: [String: [Double?]] = read(ratiosDirectory.appendingPathComponent("\(date).json")) else { return [:] }
         return raw.mapValues { values in
             func at(_ i: Int) -> Double? { i < values.count ? values[i] : nil }
-            return OfficialHistory.RatioPoint(per: at(0), pbr: at(1), yield: at(2), dps: at(3))
+            return OfficialHistory.RatioPoint(per: at(0), pbr: at(1), yield: at(2), dps: at(3), close: at(4))
         }
     }
 
@@ -48,7 +48,9 @@ struct HistoryStore {
 
     func save(ratios: [String: OfficialHistory.RatioPoint], on date: String) throws {
         let raw = ratios.mapValues { point -> [Double?] in
-            [point.per, point.pbr, point.yield, point.dps.map { roundTo($0, 4) }]
+            point.close == nil
+                ? [point.per, point.pbr, point.yield, point.dps.map { roundTo($0, 4) }]
+                : [point.per, point.pbr, point.yield, point.dps.map { roundTo($0, 4) }, point.close]
         }
         try write(raw, to: ratiosDirectory.appendingPathComponent("\(date).json"))
     }

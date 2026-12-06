@@ -117,8 +117,18 @@ struct StockDetailView: View {
                 }
                 .font(.subheadline)
                 .foregroundStyle(valuation.label.color)
-                if stock.kind == .etf {
-                    Text("ETF 只用股利法估值。").font(.caption).foregroundStyle(.secondary)
+                if let warning = valuation.warning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                if stock.kind == .etf, let detail {
+                    Text(detail.benchmark.map { "本益比、本淨比以\($0)市值加權估算。" } ?? "這檔 ETF 只用股利法估值。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 Text(stock.detailUpdatedAt == nil
@@ -138,8 +148,8 @@ struct StockDetailView: View {
 
     private func metrics(_ stock: StockSummary) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
-            MetricTile(title: "本益比", value: Format.number(stock.per), symbol: "chart.bar")
-            MetricTile(title: "本淨比", value: Format.number(stock.pbr), symbol: "building.columns")
+            MetricTile(title: stock.kind == .etf ? "成分股本益比" : "本益比", value: Format.number(stock.per), symbol: "chart.bar")
+            MetricTile(title: stock.kind == .etf ? "成分股本淨比" : "本淨比", value: Format.number(stock.pbr), symbol: "building.columns")
             MetricTile(title: "殖利率", value: Format.percentNumber(stock.dividendYield), symbol: "percent")
             MetricTile(title: "近 4 季 EPS", value: Format.number(stock.epsTTM), symbol: "dollarsign.circle")
             MetricTile(title: "連續配息", value: stock.consecutiveDividendYears.map { "\($0) 年" } ?? "—", symbol: "calendar")
@@ -278,7 +288,7 @@ struct StockDetailView: View {
     // MARK: 方法
 
     private func methodsCard(_ stock: StockSummary, _ detail: StockDetail) -> some View {
-        let methods: [ValuationMethod] = stock.kind == .etf ? [.dividend] : ValuationMethod.allCases
+        let methods: [ValuationMethod] = stock.kind == .etf && detail.benchmark == nil ? [.dividend] : ValuationMethod.allCases
         return VStack(alignment: .leading, spacing: 4) {
             Text("合理價怎麼算").font(.headline).padding(.bottom, 8)
             ForEach(Array(methods.enumerated()), id: \.element) { index, method in

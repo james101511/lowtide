@@ -151,9 +151,16 @@ struct StockRow: View {
             }
             VStack(alignment: .trailing, spacing: 4) {
                 LabelBadge(label: stock.valuation?.label, compact: true)
-                Text(Format.discount(stock.valuation) ?? " ")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if stock.valuation?.warning != nil {
+                    Label("獲利衰退", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .labelStyle(.titleAndIcon)
+                } else {
+                    Text(Format.discount(stock.valuation) ?? " ")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
             }
             .frame(width: 84, alignment: .trailing)
         }

@@ -123,14 +123,23 @@ public struct Valuation: Codable, Hashable, Sendable {
     public var discount: Double
     /// 各方法合理價的最高 ÷ 最低；只有一種方法時為 1。
     public var spread: Double?
+    /// 價值陷阱警示：看起來便宜，但獲利能力明顯下滑或正在虧損。
+    public var warning: String?
 
-    public init(methods: [MethodResult], band: ValuationBand, label: ValuationLabel, discount: Double, spread: Double? = nil) {
+    public init(
+        methods: [MethodResult], band: ValuationBand, label: ValuationLabel, discount: Double,
+        spread: Double? = nil, warning: String? = nil
+    ) {
         self.methods = methods
         self.band = band
         self.label = label
         self.discount = discount
         self.spread = spread
+        self.warning = warning
     }
+
+    /// 結論明確、而且沒有價值陷阱警示：才列入「低於合理價」的排行。
+    public var isReliable: Bool { isConclusive && warning == nil }
 
     /// 估值分歧時不給結論，也不列入「低於合理價」的排行與篩選。
     public var isConclusive: Bool { label != .divergent }
@@ -310,6 +319,10 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var pbrStats: RatioStats?
     /// 近 5 年每日殖利率（%）的分布。
     public var yieldStats: RatioStats?
+    /// 近 5 年 ROE（%，= 本淨比 ÷ 本益比）的分布，用來判斷獲利能力是否下滑。
+    public var roeStats: RatioStats?
+    /// ETF 的本益比、本淨比用哪一組成分股估算（例如「台灣 50 成分股」）。
+    public var benchmark: String?
     public var monthly: [MonthlyRatio]
     /// 例如股票分割已調整的說明。
     public var adjustmentNote: String?
@@ -318,13 +331,14 @@ public struct StockDetail: Codable, Hashable, Sendable {
     /// 明細格式版本；舊版會在下次批次優先重新回補。
     public var schemaVersion: Int?
 
-    public static let currentSchemaVersion = 3
+    public static let currentSchemaVersion = 4
 
     public init(
         code: String, name: String, kind: SecurityKind, updatedAt: String,
         quarterlyEPS: [QuarterEPS], dividends: [DividendYear], cashDividendTTM: Double?,
         latestExDividendDate: String?, perStats: RatioStats?, pbrStats: RatioStats?,
-        yieldStats: RatioStats? = nil, monthly: [MonthlyRatio], adjustmentNote: String? = nil,
+        yieldStats: RatioStats? = nil, roeStats: RatioStats? = nil, benchmark: String? = nil,
+        monthly: [MonthlyRatio], adjustmentNote: String? = nil,
         epsUpdatedAt: String? = nil, schemaVersion: Int? = StockDetail.currentSchemaVersion
     ) {
         self.code = code
@@ -338,6 +352,8 @@ public struct StockDetail: Codable, Hashable, Sendable {
         self.perStats = perStats
         self.pbrStats = pbrStats
         self.yieldStats = yieldStats
+        self.roeStats = roeStats
+        self.benchmark = benchmark
         self.monthly = monthly
         self.adjustmentNote = adjustmentNote
         self.epsUpdatedAt = epsUpdatedAt

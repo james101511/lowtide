@@ -64,7 +64,7 @@ struct OverviewView: View {
             StockListCard(stocks: Array(watchlist.recent.compactMap(store.stock).prefix(5)))
         }
 
-        SectionTitle("今日最低估", subtitle: "現價低於合理價最多，成交量 100 張以上")
+        SectionTitle("今日最低估", subtitle: "現價低於合理價最多，成交量 100 張以上，排除獲利衰退")
         StockListCard(stocks: mostUndervalued, emptyText: "明細回補中，稍後會有更多估值")
 
         SectionTitle("高股息", subtitle: "殖利率最高，且連續配息 5 年以上")
@@ -76,7 +76,9 @@ struct OverviewView: View {
     private var heroCard: some View {
         let valued = store.stocks.compactMap(\.valuation)
         let counts = Dictionary(grouping: valued, by: \.label).mapValues(\.count)
-        let below = (counts[.cheap] ?? 0) + (counts[.fairLow] ?? 0)
+        let belowAll = valued.filter { $0.label == .cheap || $0.label == .fairLow }
+        let below = belowAll.filter(\.isReliable).count
+        let traps = belowAll.count - below
 
         return VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -95,6 +97,11 @@ struct OverviewView: View {
                 Text("檔低於合理價（共 \(valued.count) 檔有估值，\(store.stocks.count) 檔股票與 ETF）")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.85))
+                if traps > 0 {
+                    Label("另有 \(traps) 檔看似便宜但獲利衰退，已排除", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
             }
             DistributionBar(counts: counts)
                 .padding(14)
@@ -125,7 +132,7 @@ struct OverviewView: View {
 
     private var mostUndervalued: [StockSummary] {
         store.stocks
-            .filter { $0.volume >= Self.minimumVolume && $0.valuation?.isConclusive == true && ($0.valuation?.discount ?? -1) > 0 }
+            .filter { $0.volume >= Self.minimumVolume && $0.valuation?.isReliable == true && ($0.valuation?.discount ?? -1) > 0 }
             .sorted { ($0.valuation?.discount ?? 0) > ($1.valuation?.discount ?? 0) }
             .prefix(8)
             .map { $0 }

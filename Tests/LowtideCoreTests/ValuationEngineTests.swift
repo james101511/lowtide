@@ -185,10 +185,45 @@ final class ValuationEngineTests: XCTestCase {
     }
 
     func testETFIgnoresPERAndPBR() throws {
-        let d = detail(kind: .etf, eps: [1, 1, 1, 1], dividends: paid(2021...2025, cash: 2), cashTTM: 2,
-                       perStats: stats(10, 12, 15), yieldStats: stats(2.5, 4, 5))
+        // 一般 ETF 沒有成分股本益比資料（perStats 為 nil）：只用股利法，季 EPS 也不會被拿來用。
+        let d = detail(kind: .etf, eps: [1, 1, 1, 1], dividends: paid(2021...2025, cash: 2), cashTTM: 2, yieldStats: stats(2.5, 4, 5))
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 30, pbrToday: 1, detail: d, referenceYear: 2026))
         XCTAssertEqual(valuation.methods.map(\.method), [.dividend])
+    }
+
+    func testIndexETFUsesConstituentRatios() throws {
+        // 大盤型 ETF：成分股加權本益比今天 20、歷史 15 / 18 / 22 → 價位 = 收盤 × 倍數 ÷ 20
+        let d = detail(kind: .etf, perStats: stats(15, 18, 22), pbrStats: stats(1.8, 2, 2.4))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 100, perToday: 20, pbrToday: 2.5, detail: d, referenceYear: 2026))
+        XCTAssertEqual(valuation.methods.map(\.method), [.per, .pbr])
+        XCTAssertEqual(try XCTUnwrap(valuation.result(for: .per)).band.fair, 90, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(valuation.result(for: .pbr)).band.fair, 80, accuracy: 1e-9)
+        XCTAssertNil(valuation.warning)
+    }
+
+    func testValueTrapWarningWhenROEFalls() throws {
+        // 本淨比很低看起來便宜，但目前 ROE = 0.5 ÷ 25 = 2%，遠低於 5 年中位數 12%
+        var d = detail(pbrStats: stats(0.8, 1.2, 1.6))
+        d.roeStats = stats(8, 12, 15)
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 50, perToday: 25, pbrToday: 0.5, detail: d, referenceYear: 2026))
+        XCTAssertEqual(valuation.label, .cheap)
+        XCTAssertNotNil(valuation.warning)
+        XCTAssertFalse(valuation.isReliable)
+    }
+
+    func testNoWarningWhenROEHolds() throws {
+        var d = detail(pbrStats: stats(0.8, 1.2, 1.6))
+        d.roeStats = stats(8, 12, 15)
+        // ROE = 0.7 ÷ 6 ≈ 11.7%，接近中位數
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 50, perToday: 6, pbrToday: 0.7, detail: d, referenceYear: 2026))
+        XCTAssertNil(valuation.warning)
+        XCTAssertTrue(valuation.isReliable)
+    }
+
+    func testLossMakingCheapStockGetsWarning() throws {
+        let d = detail(pbrStats: stats(0.8, 1.2, 1.6))
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 50, perToday: nil, pbrToday: 0.5, detail: d, referenceYear: 2026))
+        XCTAssertNotNil(valuation.warning)
     }
 
     func testAnnualEPSNeedsFullYear() {

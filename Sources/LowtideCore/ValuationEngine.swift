@@ -19,6 +19,8 @@ public struct ValuationParameters: Codable, Hashable, Sendable {
     public var maxCurrentPER: Double
     /// 各方法合理價最高 ÷ 最低超過這個值，標為「估值分歧」。
     public var maxMethodSpread: Double
+    /// 目前 ROE 低於 5 年中位數的這個比例，視為獲利能力下滑（價值陷阱警示）。
+    public var valueTrapROERatio: Double = 0.6
 
     public init(
         dividendYears: Int, minRatioSamples: Int, maxPERSpread: Double, dividendSpikeCap: Double,
@@ -155,9 +157,9 @@ public enum ValuationEngine {
         var results: [MethodResult] = []
 
         // 本益比法：EPS 太小或本益比忽高忽低時不用。
-        let eps = perToday.flatMap { $0 > 0 ? close / $0 : nil } ?? ttmEPS(detail.quarterlyEPS)
-        if kind == .stock,
-           let eps, eps > 0, close / eps <= params.maxCurrentPER,
+        // 股票用自己的本益比；大盤型 ETF 用成分股加權本益比（明細裡有 perStats 才會計算）。
+        let eps = perToday.flatMap { $0 > 0 ? close / $0 : nil } ?? (kind == .stock ? ttmEPS(detail.quarterlyEPS) : nil)
+        if let eps, eps > 0, close / eps <= params.maxCurrentPER,
            let stats = detail.perStats, stats.count >= params.minRatioSamples,
            stats.p25 > 0, stats.p75 / stats.p25 <= params.maxPERSpread {
             let multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)
@@ -184,8 +186,7 @@ public enum ValuationEngine {
         }
 
         // 本淨比法。
-        if kind == .stock,
-           let pbr = pbrToday, pbr > 0,
+        if let pbr = pbrToday, pbr > 0,
            let stats = detail.pbrStats, stats.count >= params.minRatioSamples {
             let bookValue = close / pbr
             let multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)
@@ -209,7 +210,25 @@ public enum ValuationEngine {
             band: band,
             label: label,
             discount: (band.fair - close) / band.fair,
-            spread: spread
+            spread: spread,
+            warning: valueTrapWarning(kind: kind, label: label, perToday: perToday, pbrToday: pbrToday, detail: detail, params: params)
         )
+    }
+
+    /// 看起來便宜的股票，如果獲利能力明顯變差（ROE 低於 5 年中位數的六成）或正在虧損，給出警示。
+    /// 長期走下坡的公司跟自己的歷史比永遠「便宜」，這就是價值陷阱。
+    public static func valueTrapWarning(
+        kind: SecurityKind, label: ValuationLabel, perToday: Double?, pbrToday: Double?,
+        detail: StockDetail, params: ValuationParameters = .standard
+    ) -> String? {
+        guard kind == .stock, label == .cheap || label == .fairLow else { return nil }
+        guard let per = perToday, per > 0 else {
+            return "近 4 季虧損，只靠淨值或股利估值，留意價值陷阱"
+        }
+        guard let pbr = pbrToday, pbr > 0,
+              let roe = detail.roeStats, roe.count >= params.minRatioSamples, roe.p50 > 0 else { return nil }
+        let current = pbr / per * 100
+        guard current < roe.p50 * params.valueTrapROERatio else { return nil }
+        return "獲利能力下滑：ROE 約 \(percentText(current))，5 年中位數 \(percentText(roe.p50))，留意價值陷阱"
     }
 }
