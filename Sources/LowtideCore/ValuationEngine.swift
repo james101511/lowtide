@@ -155,6 +155,9 @@ public enum ValuationEngine {
     ) -> Valuation? {
         guard close > 0 else { return nil }
         var results: [MethodResult] = []
+        // 大盤型 ETF（有成分股基準）只用本益比法：本淨比會被權值股獲利能力的結構變化扭曲，
+        // 市值型 ETF 的殖利率本來就低，都不適合判斷貴或便宜。
+        let indexETF = kind == .etf && detail.benchmark != nil
 
         // 本益比法：EPS 太小或本益比忽高忽低時不用。
         // 股票用自己的本益比；大盤型 ETF 用成分股加權本益比（明細裡有 perStats 才會計算）。
@@ -173,7 +176,7 @@ public enum ValuationEngine {
         let recentCash = kind == .stock
             ? (dividendPerShareToday.flatMap { $0 > 0 ? $0 : nil } ?? detail.cashDividendTTM)
             : detail.cashDividendTTM
-        if eligibility.eligible,
+        if !indexETF, eligibility.eligible,
            let ttm = recentCash, ttm > 0,
            let yields = detail.yieldStats, yields.count >= params.minRatioSamples,
            yields.p25 > 0, yields.p75 / yields.p25 <= params.maxPERSpread {
@@ -186,7 +189,7 @@ public enum ValuationEngine {
         }
 
         // 本淨比法。
-        if let pbr = pbrToday, pbr > 0,
+        if !indexETF, let pbr = pbrToday, pbr > 0,
            let stats = detail.pbrStats, stats.count >= params.minRatioSamples {
             let bookValue = close / pbr
             let multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)

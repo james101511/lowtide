@@ -127,7 +127,7 @@ struct StockDetailView: View {
                         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 if stock.kind == .etf, let detail {
-                    Text(detail.benchmark.map { "本益比、本淨比以\($0)市值加權估算。" } ?? "這檔 ETF 只用股利法估值。")
+                    Text(detail.benchmark.map { "大盤型 ETF 只用本益比法，以\($0)的市值加權本益比估算。" } ?? "這檔 ETF 只用股利法估值。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -293,7 +293,12 @@ struct StockDetailView: View {
     // MARK: 方法
 
     private func methodsCard(_ stock: StockSummary, _ detail: StockDetail) -> some View {
-        let methods: [ValuationMethod] = stock.kind == .etf && detail.benchmark == nil ? [.dividend] : ValuationMethod.allCases
+        let methods: [ValuationMethod]
+        if stock.kind == .stock {
+            methods = ValuationMethod.allCases
+        } else {
+            methods = detail.benchmark == nil ? [.dividend] : [.per]
+        }
         return VStack(alignment: .leading, spacing: 4) {
             Text("合理價怎麼算").font(.headline).padding(.bottom, 8)
             ForEach(Array(methods.enumerated()), id: \.element) { index, method in

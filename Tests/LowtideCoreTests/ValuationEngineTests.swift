@@ -191,13 +191,15 @@ final class ValuationEngineTests: XCTestCase {
         XCTAssertEqual(valuation.methods.map(\.method), [.dividend])
     }
 
-    func testIndexETFUsesConstituentRatios() throws {
+    func testIndexETFUsesConstituentPEROnly() throws {
         // 大盤型 ETF：成分股加權本益比今天 20、歷史 15 / 18 / 22 → 價位 = 收盤 × 倍數 ÷ 20
-        let d = detail(kind: .etf, perStats: stats(15, 18, 22), pbrStats: stats(1.8, 2, 2.4))
+        // 本淨比與股利法都不用。
+        var d = detail(kind: .etf, dividends: paid(2021...2025, cash: 2), cashTTM: 2,
+                       perStats: stats(15, 18, 22), pbrStats: stats(1.8, 2, 2.4), yieldStats: stats(2.5, 4, 5))
+        d.benchmark = "台灣 50 成分股"
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 100, perToday: 20, pbrToday: 2.5, detail: d, referenceYear: 2026))
-        XCTAssertEqual(valuation.methods.map(\.method), [.per, .pbr])
-        XCTAssertEqual(try XCTUnwrap(valuation.result(for: .per)).band.fair, 90, accuracy: 1e-9)
-        XCTAssertEqual(try XCTUnwrap(valuation.result(for: .pbr)).band.fair, 80, accuracy: 1e-9)
+        XCTAssertEqual(valuation.methods.map(\.method), [.per])
+        XCTAssertEqual(valuation.band.fair, 90, accuracy: 1e-9)
         XCTAssertNil(valuation.warning)
     }
 
