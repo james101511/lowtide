@@ -434,7 +434,7 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var adjustmentNote: String?
     /// EPS 最後更新日期（EPS 只用於顯示，逐檔慢慢補）。
     public var epsUpdatedAt: String?
-    /// 近 27 個月營收（元），由舊到新；官方全市場月營收。
+    /// 近 51 個月營收（元），由舊到新；官方全市場月營收。
     public var monthlyRevenue: [MonthRevenue]?
     /// 明細格式版本；舊版會在下次批次優先重新回補。
     public var schemaVersion: Int?

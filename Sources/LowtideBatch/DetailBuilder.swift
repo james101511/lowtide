@@ -244,7 +244,7 @@ enum DetailBuilder {
             .map { $0 }
     }
 
-    /// 官方月營收（千元）→ 這一檔的月營收（元），由舊到新，保留近 27 個月。
+    /// 官方月營收（千元）→ 這一檔的月營收（元），由舊到新，保留近 51 個月。
     /// 每個月份檔同時有「當月」與「去年當月」，所以 15 個月的檔案就有 27 個月的營收；兩者都有時以當月公布的為準。
     static func monthlyRevenue(code: String, history: [(month: String, points: [String: OfficialRevenue.Point])]) -> [MonthRevenue]? {
         var byMonth: [String: Double] = [:]
@@ -258,7 +258,7 @@ enum DetailBuilder {
             byMonth[month] = point.revenue * 1000
         }
         guard !byMonth.isEmpty else { return nil }
-        return byMonth.map { MonthRevenue(month: $0.key, revenue: $0.value) }.sorted { $0.month < $1.month }.suffix(27).map { $0 }
+        return byMonth.map { MonthRevenue(month: $0.key, revenue: $0.value) }.sorted { $0.month < $1.month }.suffix(51).map { $0 }
     }
 
     /// 約一年前（最新取樣往前 52 週）的近 4 季 EPS：當時的收盤價 ÷ 本益比；當時沒有本益比（虧損）為 0。

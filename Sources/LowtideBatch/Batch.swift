@@ -71,8 +71,8 @@ struct Runner {
     /// 官方資料少於這個數量就視為異常，不覆蓋舊資料。
     static let minimumQuotes = 1500
     static let historyYears = 5
-    /// 月營收保留幾個月的檔案（加上每個檔案裡的「去年當月」，共約 27 個月）。
-    static let revenueMonths = 14
+    /// 月營收保留幾個月的檔案（加上每個檔案裡的「去年當月」，共約 51 個月，夠畫 3 個完整年度）。
+    static let revenueMonths = 38
 
     func run() async throws {
         let now = Date()
