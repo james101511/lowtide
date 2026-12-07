@@ -64,7 +64,7 @@ struct OverviewView: View {
             StockListCard(stocks: Array(watchlist.recent.compactMap(store.stock).prefix(5)))
         }
 
-        SectionTitle("今日最低估", subtitle: "現價低於合理價最多，成交量 100 張以上，排除有警示或低信心的估值")
+        SectionTitle("今日最低估", subtitle: "依價值分數（折價最多算 35% + 盈餘殖利率 + 現金殖利率），只看信心高、沒有警示，成交量 100 張以上")
         StockListCard(stocks: mostUndervalued, emptyText: "明細回補中，稍後會有更多估值")
 
         SectionTitle("高股息", subtitle: "殖利率最高，且連續配息 5 年以上")
@@ -132,8 +132,8 @@ struct OverviewView: View {
 
     private var mostUndervalued: [StockSummary] {
         store.stocks
-            .filter { $0.volume >= Self.minimumVolume && $0.valuation?.isReliable == true && ($0.valuation?.discount ?? -1) > 0 }
-            .sorted { ($0.valuation?.discount ?? 0) > ($1.valuation?.discount ?? 0) }
+            .filter { $0.volume >= Self.minimumVolume && $0.valueScore != nil }
+            .sorted { ($0.valueScore ?? 0) > ($1.valueScore ?? 0) }
             .prefix(8)
             .map { $0 }
     }

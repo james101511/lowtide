@@ -133,6 +133,10 @@ public struct ValuationWarning: Codable, Hashable, Sendable {
         case revenueDecline
         /// 折價大到不合常理：基本面劇變或資料落差
         case needsReview
+        /// 近 4 季 EPS 比一年前大增：歷史本益比來自獲利較低的時期，不能直接比
+        case earningsJump
+        /// 近 4 季 EPS 比一年前大減：去年的股利可能會砍
+        case earningsDrop
 
         /// 列表上的短標籤。
         public var title: String {
@@ -143,6 +147,8 @@ public struct ValuationWarning: Codable, Hashable, Sendable {
             case .valueTrap: return "獲利衰退"
             case .revenueDecline: return "營收衰退"
             case .needsReview: return "需查證"
+            case .earningsJump: return "獲利跳升"
+            case .earningsDrop: return "獲利大減"
             }
         }
     }
@@ -185,11 +191,13 @@ public struct Valuation: Codable, Hashable, Sendable {
     public var confidence: ValuationConfidence?
     /// 信心不是「高」的原因。
     public var confidenceNote: String?
+    /// 標籤的補充說明，例如相對歷史便宜、但本益比與殖利率都不算便宜而改標合理偏低。
+    public var labelNote: String?
 
     public init(
         methods: [MethodResult], band: ValuationBand, label: ValuationLabel, discount: Double,
         spread: Double? = nil, warnings: [ValuationWarning]? = nil,
-        confidence: ValuationConfidence? = nil, confidenceNote: String? = nil
+        confidence: ValuationConfidence? = nil, confidenceNote: String? = nil, labelNote: String? = nil
     ) {
         self.methods = methods
         self.band = band
@@ -199,6 +207,7 @@ public struct Valuation: Codable, Hashable, Sendable {
         self.warnings = warnings.flatMap { $0.isEmpty ? nil : $0 }
         self.confidence = confidence
         self.confidenceNote = confidenceNote
+        self.labelNote = labelNote
     }
 
     public var allWarnings: [ValuationWarning] { warnings ?? [] }
@@ -258,6 +267,18 @@ public struct StockSummary: Codable, Hashable, Sendable, Identifiable {
         self.consecutiveDividendYears = consecutiveDividendYears
         self.valuation = valuation
         self.detailUpdatedAt = detailUpdatedAt
+    }
+}
+
+extension StockSummary {
+    /// 「今日最低估」的排序分數 = 折價率（最多算到 35%）+ 盈餘殖利率（1 ÷ 本益比）+ 現金殖利率。
+    /// 只給低於合理價、沒有警示的；股票要信心高，ETF 信心中以上。
+    /// 不直接用最大折價排序：回測裡折價最深的一群表現最差（多半是基本面出事）。
+    public var valueScore: Double? {
+        guard let valuation, valuation.isReliable, valuation.discount > 0,
+              kind == .etf || valuation.confidence == .high else { return nil }
+        let earningsYield = per.map { $0 > 0 ? 1 / $0 : 0 } ?? 0
+        return Swift.min(valuation.discount, 0.35) + earningsYield + (dividendYield ?? 0) / 100
     }
 }
 
@@ -404,6 +425,8 @@ public struct StockDetail: Codable, Hashable, Sendable {
     public var roeStats: RatioStats?
     /// 「隔年殖利率」（%）的分布：一年後公布的每股股利 ÷ 當時股價。預估殖利率法用。
     public var forwardYieldStats: RatioStats?
+    /// 約一年前的近 4 季 EPS（官方本益比反推；當時虧損為 0）。用來判斷獲利是否剛跳升或腰斬。
+    public var epsYearAgo: Double?
     /// ETF 的本益比、本淨比用哪一組成分股估算（例如「台灣 50 成分股」）。
     public var benchmark: String?
     public var monthly: [MonthlyRatio]
@@ -416,13 +439,13 @@ public struct StockDetail: Codable, Hashable, Sendable {
     /// 明細格式版本；舊版會在下次批次優先重新回補。
     public var schemaVersion: Int?
 
-    public static let currentSchemaVersion = 5
+    public static let currentSchemaVersion = 6
 
     public init(
         code: String, name: String, kind: SecurityKind, updatedAt: String,
         quarterlyEPS: [QuarterEPS], dividends: [DividendYear], cashDividendTTM: Double?,
         latestExDividendDate: String?, perStats: RatioStats?, pbrStats: RatioStats?,
-        yieldStats: RatioStats? = nil, roeStats: RatioStats? = nil, forwardYieldStats: RatioStats? = nil, benchmark: String? = nil,
+        yieldStats: RatioStats? = nil, roeStats: RatioStats? = nil, forwardYieldStats: RatioStats? = nil, epsYearAgo: Double? = nil, benchmark: String? = nil,
         monthly: [MonthlyRatio], adjustmentNote: String? = nil,
         epsUpdatedAt: String? = nil, monthlyRevenue: [MonthRevenue]? = nil,
         schemaVersion: Int? = StockDetail.currentSchemaVersion
@@ -440,6 +463,7 @@ public struct StockDetail: Codable, Hashable, Sendable {
         self.yieldStats = yieldStats
         self.roeStats = roeStats
         self.forwardYieldStats = forwardYieldStats
+        self.epsYearAgo = epsYearAgo
         self.benchmark = benchmark
         self.monthly = monthly
         self.adjustmentNote = adjustmentNote

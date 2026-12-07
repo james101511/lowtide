@@ -209,7 +209,9 @@ final class ValuationEngineTests: XCTestCase {
         var d = detail(pbrStats: stats(0.8, 1.2, 1.6))
         d.roeStats = stats(8, 12, 15)
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .stock, close: 50, perToday: 25, pbrToday: 0.5, detail: d, referenceYear: 2026))
-        XCTAssertEqual(valuation.label, .cheap)
+        // 相對歷史便宜，但本益比 25 倍又沒有配息：不到「便宜」的絕對門檻，改標合理偏低。
+        XCTAssertEqual(valuation.label, .fairLow)
+        XCTAssertNotNil(valuation.labelNote)
         XCTAssertTrue(valuation.allWarnings.contains { $0.kind == .valueTrap })
         XCTAssertFalse(valuation.isReliable)
     }
@@ -447,6 +449,68 @@ final class ValuationEngineTests: XCTestCase {
         let valuation = try XCTUnwrap(ValuationEngine.evaluate(kind: .etf, close: 45, pbrToday: nil, detail: d, referenceYear: 2026))
         XCTAssertEqual(valuation.confidence, .medium)
         XCTAssertTrue(valuation.isReliable)
+    }
+
+    // MARK: 獲利變化、絕對門檻、排序分數
+
+    func testEarningsJumpSkipsPERMethod() throws {
+        // 近 4 季 EPS 8，一年前只有 2 → 歷史本益比不可比，本益比法不採用。
+        var d = cheapStock()
+        d.epsYearAgo = 2
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertNil(valuation.result(for: .per))
+        XCTAssertTrue(valuation.allWarnings.contains { $0.kind == .earningsJump })
+    }
+
+    func testTurnaroundFromLossCountsAsJump() throws {
+        var d = cheapStock()
+        d.epsYearAgo = 0
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertNil(valuation.result(for: .per))
+    }
+
+    func testEarningsDropCutsDividendBasis() throws {
+        // 近 4 季 EPS 8，一年前 16 → 少一半：股利 4 下修成 2，並加上警示。
+        var d = cheapStock()
+        d.epsYearAgo = 16
+        let valuation = try XCTUnwrap(ValuationEngine.evaluate(
+            kind: .stock, close: 80, perToday: 10, pbrToday: nil, dividendPerShareToday: 4, detail: d, referenceYear: 2026
+        ))
+        XCTAssertEqual(try XCTUnwrap(valuation.result(for: .dividend)).basis, 2, accuracy: 1e-9)
+        XCTAssertTrue(valuation.allWarnings.contains { $0.kind == .earningsDrop })
+    }
+
+    func testCheapNeedsAbsoluteAnchor() {
+        let band = ValuationBand(cheap: 100, fair: 120, expensive: 150)
+        let relative = ValuationEngine.label(close: 90, band: band)
+        XCTAssertEqual(relative, .cheap)
+        // 本益比 30 倍、殖利率 2% → 合理偏低
+        XCTAssertEqual(ValuationEngine.anchoredLabel(relative, kind: .stock, per: 30, dividendYield: 2).label, .fairLow)
+        // 本益比 15 倍或殖利率 5% 任一符合 → 維持便宜
+        XCTAssertEqual(ValuationEngine.anchoredLabel(relative, kind: .stock, per: 15, dividendYield: 1).label, .cheap)
+        XCTAssertEqual(ValuationEngine.anchoredLabel(relative, kind: .stock, per: 30, dividendYield: 5).label, .cheap)
+        // ETF 不套用
+        XCTAssertEqual(ValuationEngine.anchoredLabel(relative, kind: .etf, per: nil, dividendYield: nil).label, .cheap)
+    }
+
+    func testValueScoreCapsDiscount() {
+        let band = ValuationBand(cheap: 80, fair: 100, expensive: 130)
+        func summary(discount: Double, confidence: ValuationConfidence) -> StockSummary {
+            StockSummary(
+                code: "1", name: "x", market: .twse, kind: .stock, industry: nil, close: 100 * (1 - discount), change: 0, volume: 1,
+                per: 10, pbr: 1, dividendYield: 5, epsTTM: nil, consecutiveDividendYears: nil,
+                valuation: Valuation(methods: [], band: band, label: .cheap, discount: discount, confidence: confidence),
+                detailUpdatedAt: nil
+            )
+        }
+        // 折價 60% 只算 35%：0.35 + 1/10 + 5%
+        XCTAssertEqual(summary(discount: 0.6, confidence: .high).valueScore ?? 0, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(summary(discount: 0.2, confidence: .high).valueScore ?? 0, 0.35, accuracy: 1e-9)
+        XCTAssertNil(summary(discount: 0.2, confidence: .medium).valueScore)
     }
 
     func testBondAndLeveragedETFsAreNotValued() {

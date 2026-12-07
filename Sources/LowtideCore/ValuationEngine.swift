@@ -37,6 +37,13 @@ public struct ValuationParameters: Codable, Hashable, Sendable {
     public var minConfidentSamples: Int = 156
     /// 各方法合理價最高 ÷ 最低超過這個值，信心標為中。
     public var moderateSpread: Double = 1.8
+    /// 近 4 季 EPS ÷ 一年前超過這個值（或一年前虧損），視為獲利跳升：歷史本益比不可比，不用本益比法。
+    public var earningsJumpRatio: Double = 1.8
+    /// 近 4 季 EPS ÷ 一年前低於這個值，視為獲利大減。
+    public var earningsDropRatio: Double = 0.6
+    /// 標「便宜」的絕對門檻：股票要本益比不超過這個值，或殖利率至少 `minCheapYield`%。
+    public var maxCheapPER: Double = 20
+    public var minCheapYield: Double = 4
 
     public init(
         dividendYears: Int, minRatioSamples: Int, maxPERSpread: Double, dividendSpikeCap: Double,
@@ -272,7 +279,14 @@ public enum ValuationEngine {
         // 本益比法：EPS 太小或本益比忽高忽低時不用。
         // 股票用自己的本益比；大盤型 ETF 用成分股加權本益比（明細裡有 perStats 才會計算）。
         let eps = perToday.flatMap { $0 > 0 ? close / $0 : nil } ?? (kind == .stock ? ttmEPS(detail.quarterlyEPS) : nil)
-        if let eps, eps > 0, close / eps <= params.maxCurrentPER,
+        // 獲利變化：近 4 季 EPS ÷ 一年前（一年前虧損視為無限大）。
+        let epsChange: Double? = {
+            guard kind == .stock, let eps, eps > 0, let before = detail.epsYearAgo else { return nil }
+            return before > 0 ? eps / before : .infinity
+        }()
+        // 獲利剛跳升時，歷史本益比來自獲利較低的時期（本益比偏高），拿來乘現在的 EPS 會高估合理價。
+        let earningsJump = (epsChange ?? 0) >= params.earningsJumpRatio
+        if !earningsJump, let eps, eps > 0, close / eps <= params.maxCurrentPER,
            let stats = detail.perStats, stats.count >= params.minRatioSamples,
            stats.p25 > 0, stats.p75 / stats.p25 <= params.maxPERSpread {
             let multiples = ValuationBand(cheap: stats.p25, fair: stats.p50, expensive: stats.p75)
@@ -286,8 +300,16 @@ public enum ValuationEngine {
         let recentCash = kind == .stock
             ? (dividendPerShareToday.flatMap { $0 > 0 ? $0 : nil } ?? detail.cashDividendTTM)
             : detail.cashDividendTTM
-        let cashBasis = recentCash.flatMap { cash in
+        var cashBasis = recentCash.flatMap { cash in
             cash > 0 ? dividendBasis(ttm: cash, dividends: detail.dividends, referenceYear: referenceYear, cap: params.dividendSpikeCap) : nil
+        }
+        // 最近一年的股利是用去年的獲利配的；獲利下滑時，下一次股利多半跟著減少，所以同比例下修。
+        if kind == .stock, var basis = cashBasis, let change = epsChange, change < 1 {
+            basis.value *= change
+            basis.note = [basis.note, "近 4 季 EPS 比一年前少 \(percentText((1 - change) * 100))，股利同比例下修"]
+                .compactMap { $0 }
+                .joined(separator: "；")
+            cashBasis = basis
         }
         if !indexETF, eligibility.eligible, let basis = cashBasis,
            let yields = detail.yieldStats, yields.count >= params.minRatioSamples,
@@ -347,7 +369,9 @@ public enum ValuationEngine {
 
         let fairs = results.map(\.band.fair)
         let spread = (fairs.max() ?? 0) / Swift.max(fairs.min() ?? 1, .leastNonzeroMagnitude)
-        let label = spread > params.maxMethodSpread ? .divergent : label(close: close, band: band)
+        let relative = spread > params.maxMethodSpread ? .divergent : label(close: close, band: band)
+        let yieldToday = dividendPerShareToday.map { $0 / close * 100 } ?? detail.cashDividendTTM.map { $0 / close * 100 }
+        let (label, labelNote) = anchoredLabel(relative, kind: kind, per: perToday, dividendYield: yieldToday, params: params)
         let discount = (band.fair - close) / band.fair
         let confidence = confidence(kind: kind, methods: results, spread: spread, indexETF: indexETF, detail: detail, params: params)
 
@@ -359,11 +383,26 @@ public enum ValuationEngine {
             spread: spread,
             warnings: warnings(
                 kind: kind, label: label, discount: discount, perToday: perToday, pbrToday: pbrToday,
-                detail: detail, params: params
+                epsChange: epsChange, detail: detail, params: params
             ),
             confidence: confidence.level,
-            confidenceNote: confidence.note
+            confidenceNote: confidence.note,
+            labelNote: labelNote
         )
+    }
+
+    /// 絕對門檻：「便宜」不能只是比自己的歷史便宜。股票的本益比要不超過 20 倍，或殖利率至少 4%，
+    /// 否則改標「合理偏低」。例如本益比 30 倍的股票，只因為歷史中位數 45 倍就被叫便宜，並不合理。
+    public static func anchoredLabel(
+        _ label: ValuationLabel, kind: SecurityKind, per: Double?, dividendYield: Double?,
+        params: ValuationParameters = .standard
+    ) -> (label: ValuationLabel, note: String?) {
+        guard label == .cheap, kind == .stock else { return (label, nil) }
+        if let per, per > 0, per <= params.maxCheapPER { return (label, nil) }
+        if let dividendYield, dividendYield >= params.minCheapYield { return (label, nil) }
+        let perText = per.flatMap { $0 > 0 ? "本益比 \(rounded($0)) 倍" : nil } ?? "近 4 季虧損"
+        let yieldText = dividendYield.map { "殖利率 \(percentText($0))" } ?? "沒有配息"
+        return (.fairLow, "比自己的歷史便宜，但\(perText)、\(yieldText)都不算低（便宜的門檻：本益比 \(Int(params.maxCheapPER)) 倍以下或殖利率 \(Int(params.minCheapYield))% 以上），所以標合理偏低")
     }
 
     /// 綜合價位的「票」：股利法與預估殖利率法都以同一筆配息為基礎，兩者都有時合併成一票（平均），
@@ -391,10 +430,19 @@ public enum ValuationEngine {
     /// 各方法會一起說便宜，直到財報追上來。所以另外看虧損、一次性獲利、ROE 與月營收。
     public static func warnings(
         kind: SecurityKind, label: ValuationLabel, discount: Double, perToday: Double?, pbrToday: Double?,
-        detail: StockDetail, params: ValuationParameters = .standard
+        epsChange: Double? = nil, detail: StockDetail, params: ValuationParameters = .standard
     ) -> [ValuationWarning] {
         guard label == .cheap || label == .fairLow else { return [] }
         var result: [ValuationWarning] = []
+
+        if let change = epsChange {
+            if change >= params.earningsJumpRatio {
+                let text = change.isFinite ? "近 4 季 EPS 是一年前的 \(rounded(change)) 倍" : "一年前還在虧損，近 4 季轉為獲利"
+                result.append(ValuationWarning(.earningsJump, "\(text)：歷史本益比來自獲利較低的時期，不能直接比，本益比法不採用；也要確認獲利能不能持續"))
+            } else if change <= params.earningsDropRatio {
+                result.append(ValuationWarning(.earningsDrop, "近 4 季 EPS 比一年前少 \(percentText((1 - change) * 100))：去年的股利可能會砍，便宜可能只是反映獲利下滑"))
+            }
+        }
 
         if kind == .stock {
             if let per = perToday, per > 0 {

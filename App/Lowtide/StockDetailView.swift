@@ -149,6 +149,11 @@ struct StockDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
+                if let note = valuation.labelNote {
+                    Label(note, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if let note = valuation.confidenceNote {
                     Label(note, systemImage: "gauge.with.dots.needle.33percent")
                         .font(.caption)

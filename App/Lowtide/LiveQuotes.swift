@@ -75,9 +75,16 @@ extension StockSummary {
         var copy = self
         copy.close = quote.price
         copy.change = quote.price - quote.previousClose
+        // 本益比與殖利率跟著價格變。
+        let ratio = close > 0 ? quote.price / close : 1
+        copy.per = per.map { $0 * ratio }
+        copy.dividendYield = dividendYield.map { $0 / ratio }
         if var valuation = copy.valuation {
             if valuation.isConclusive {
-                valuation.label = ValuationEngine.label(close: quote.price, band: valuation.band)
+                let relative = ValuationEngine.label(close: quote.price, band: valuation.band)
+                let anchored = ValuationEngine.anchoredLabel(relative, kind: kind, per: copy.per, dividendYield: copy.dividendYield)
+                valuation.label = anchored.label
+                valuation.labelNote = anchored.note
             }
             valuation.discount = (valuation.band.fair - quote.price) / valuation.band.fair
             // 警示只針對「看起來便宜」；價格漲上去就不再適用。

@@ -16,6 +16,7 @@ struct ScreenerCriteria: Equatable {
     }
 
     enum Sort: String, CaseIterable, Identifiable {
+        case score = "價值分數"
         case discount = "折價率"
         case yield = "殖利率"
         case per = "本益比"
@@ -32,12 +33,12 @@ struct ScreenerCriteria: Equatable {
     var minConsecutiveYears: Int = 0
     /// 只看可靠的估值：排除有警示（虧損、獲利或營收衰退、一次性獲利、折價不合常理）或信心低的。
     var onlyReliable = true
-    var sort: Sort = .discount
+    var sort: Sort = .score
 
     static let highYield = ScreenerCriteria(scope: .all, minYield: 5, minConsecutiveYears: 5, sort: .yield)
     static let lowPER = ScreenerCriteria(scope: .stock, maxPER: 12, sort: .per)
-    static let belowFair = ScreenerCriteria(scope: .all, value: .belowFair, sort: .discount)
-    static let cheapETF = ScreenerCriteria(scope: .etf, value: .belowFair, sort: .discount)
+    static let belowFair = ScreenerCriteria(scope: .all, value: .belowFair, sort: .score)
+    static let cheapETF = ScreenerCriteria(scope: .etf, value: .belowFair, sort: .score)
 
     func matches(_ stock: StockSummary) -> Bool {
         switch scope {
@@ -69,6 +70,9 @@ struct ScreenerCriteria: Equatable {
 
     func sorted(_ stocks: [StockSummary]) -> [StockSummary] {
         switch sort {
+        case .score:
+            // 價值分數：折價最多算 35% + 盈餘殖利率 + 現金殖利率；沒有分數的排最後。
+            return stocks.sorted { ($0.valueScore ?? -.infinity) > ($1.valueScore ?? -.infinity) }
         case .discount:
             // 估值分歧的排在最後。
             func key(_ s: StockSummary) -> Double {

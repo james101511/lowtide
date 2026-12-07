@@ -78,6 +78,7 @@ enum DetailBuilder {
         var yieldStats: RatioStats?
         var roeStats: RatioStats?
         var forwardYieldStats: RatioStats?
+        var epsYearAgo: Double?
         var monthly: [MonthlyRatio] = []
 
         if kind == .stock {
@@ -97,6 +98,7 @@ enum DetailBuilder {
             let forward = forwardYields(ratioSeries)
             forwardYieldStats = ValuationEngine.stats(forward.map(\.yield), from: forward.first?.date ?? from, to: forward.last?.date ?? to)
             monthly = monthlyRatios(ratioSeries)
+            epsYearAgo = Self.epsYearAgo(ratioSeries, quarterlyEPS: quarterlyEPS)
         } else {
             let series = trailingYields(prices: etfSeries, events: events, splits: splits)
             yieldStats = ValuationEngine.stats(series.map(\.yield), from: series.first?.date ?? today, to: series.last?.date ?? today)
@@ -127,6 +129,7 @@ enum DetailBuilder {
             yieldStats: yieldStats.map(rounded),
             roeStats: roeStats.map(rounded),
             forwardYieldStats: forwardYieldStats.map(rounded),
+            epsYearAgo: epsYearAgo.map { roundTo($0, 4) },
             benchmark: benchmark?.name,
             monthly: monthly,
             adjustmentNote: note,
@@ -258,6 +261,26 @@ enum DetailBuilder {
         return byMonth.map { MonthRevenue(month: $0.key, revenue: $0.value) }.sorted { $0.month < $1.month }.suffix(27).map { $0 }
     }
 
+    /// 約一年前（最新取樣往前 52 週）的近 4 季 EPS：當時的收盤價 ÷ 本益比；當時沒有本益比（虧損）為 0。
+    /// 當時算不出收盤價（沒配息）時，改用季 EPS 明細的前 4 季合計。
+    static func epsYearAgo(_ series: [(date: String, point: OfficialHistory.RatioPoint)], quarterlyEPS: [QuarterEPS]) -> Double? {
+        if let latest = series.last?.date {
+            let target = TaipeiDate.shift(latest, days: -364)
+            let near = series.filter { abs(dayDistance($0.date, target)) <= 10 }
+            if let sample = near.min(by: { abs(dayDistance($0.date, target)) < abs(dayDistance($1.date, target)) }) {
+                if sample.point.per == nil, sample.point.pbr != nil { return 0 }
+                if let per = sample.point.per, per > 0, let close = sample.point.impliedClose { return close / per }
+            }
+        }
+        guard quarterlyEPS.count >= 8 else { return nil }
+        return quarterlyEPS.suffix(8).prefix(4).reduce(0) { $0 + $1.eps }
+    }
+
+    private static func dayDistance(_ a: String, _ b: String) -> Int {
+        guard let x = TaipeiDate.date(a), let y = TaipeiDate.date(b) else { return Int.max / 2 }
+        return Int((x.timeIntervalSince(y) / 86400).rounded())
+    }
+
     /// 每個取樣日的「隔年殖利率」（%）：約一年後官方公布的每股股利 ÷ 當天收盤價。
     /// 預估殖利率法的分子是預估的下一年度股利，倍數也要用同樣定義的殖利率。最近一年的取樣還不知道答案，不納入。
     static func forwardYields(_ series: [(date: String, point: OfficialHistory.RatioPoint)]) -> [(date: String, yield: Double)] {
@@ -314,7 +337,8 @@ extension Valuation {
             spread: spread.map { roundTo($0) },
             warnings: warnings,
             confidence: confidence,
-            confidenceNote: confidenceNote
+            confidenceNote: confidenceNote,
+            labelNote: labelNote
         )
     }
 }
