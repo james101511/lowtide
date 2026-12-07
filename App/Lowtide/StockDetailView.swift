@@ -18,7 +18,10 @@ struct StockDetailView: View {
                     valuationCard(stock)
                     metrics(stock)
                     if let detail {
-                        if stock.kind == .stock { epsCard(detail) }
+                        if stock.kind == .stock {
+                            epsCard(detail)
+                            revenueCard(detail)
+                        }
                         dividendCard(stock, detail)
                         methodsCard(stock, detail)
                     } else if let loadError {
@@ -246,6 +249,131 @@ struct StockDetailView: View {
     private func shortQuarter(_ period: String) -> String {
         // "2026Q3" → "26Q3"
         String(period.dropFirst(2))
+    }
+
+    // MARK: 月營收
+
+    private struct RevenueBar: Identifiable {
+        var id: String { month }
+        var month: String
+        var label: String
+        var revenue: Double
+        var lastYear: Double?
+    }
+
+    private func revenueCard(_ detail: StockDetail) -> some View {
+        let months = detail.monthlyRevenue ?? []
+        let byMonth = Dictionary(months.map { ($0.month, $0.revenue) }, uniquingKeysWith: { _, last in last })
+        let recent = Array(months.suffix(12))
+        // 金額大的用億元，小公司用百萬元。
+        let useHundredMillion = (recent.map(\.revenue).max() ?? 0) >= 1e9
+        let divisor = useHundredMillion ? 1e8 : 1e6
+        let bars = recent.map { item in
+            RevenueBar(
+                month: item.month,
+                label: "\(Int(item.month.suffix(2)) ?? 0)月",
+                revenue: item.revenue / divisor,
+                lastYear: byMonth[ValuationEngine.shiftMonth(item.month, by: -12)].map { $0 / divisor }
+            )
+        }
+        let latest = recent.last
+        let latestGrowth = latest.flatMap { item in
+            byMonth[ValuationEngine.shiftMonth(item.month, by: -12)].flatMap { $0 > 0 ? item.revenue / $0 - 1 : nil }
+        }
+        let threeMonthGrowth = ValuationEngine.revenueGrowth(months).map { $0 - 1 }
+        let yearToDate = latest.flatMap { item -> Double? in
+            guard let year = Int(item.month.prefix(4)), let last = Int(item.month.suffix(2)) else { return nil }
+            var current = 0.0, previous = 0.0
+            for month in 1...last {
+                let key = "\(year)-\(month < 10 ? "0" : "")\(month)"
+                guard let now = byMonth[key], let before = byMonth[ValuationEngine.shiftMonth(key, by: -12)] else { return nil }
+                current += now
+                previous += before
+            }
+            return previous > 0 ? current / previous - 1 : nil
+        }
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("月營收").font(.headline)
+                Spacer()
+                Text("近 12 個月 · \(useHundredMillion ? "億元" : "百萬元")").font(.caption).foregroundStyle(.secondary)
+            }
+            if bars.isEmpty {
+                Text("沒有月營收資料").foregroundStyle(.secondary)
+            } else {
+                Chart {
+                    ForEach(bars) { bar in
+                        BarMark(x: .value("月", bar.month), y: .value("營收", bar.revenue))
+                            .cornerRadius(4)
+                            .foregroundStyle(Theme.accent.gradient)
+                    }
+                    ForEach(bars.filter { $0.lastYear != nil }) { bar in
+                        LineMark(x: .value("月", bar.month), y: .value("去年同月", bar.lastYear ?? 0))
+                            .foregroundStyle(Color.secondary)
+                            .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                            .interpolationMethod(.monotone)
+                        PointMark(x: .value("月", bar.month), y: .value("去年同月", bar.lastYear ?? 0))
+                            .foregroundStyle(Color.secondary)
+                            .symbolSize(14)
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks(values: bars.map(\.month)) { value in
+                        AxisValueLabel {
+                            if let month = value.as(String.self) {
+                                Text("\(Int(month.suffix(2)) ?? 0)")
+                            }
+                        }
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading) { _ in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
+                        AxisValueLabel()
+                    }
+                }
+                .frame(height: 190)
+                HStack(spacing: 14) {
+                    legend(color: Theme.accent, text: "當月營收")
+                    legend(color: .secondary, text: "去年同月", dashed: true)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Divider()
+                HStack(spacing: 10) {
+                    growthItem(latest.map { "\(Int($0.month.suffix(2)) ?? 0) 月年增" } ?? "最新年增", latestGrowth)
+                    growthItem("近 3 個月年增", threeMonthGrowth)
+                    growthItem("今年累計年增", yearToDate)
+                }
+            }
+        }
+        .card(padding: 18)
+    }
+
+    private func legend(color: Color, text: String, dashed: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            if dashed {
+                Rectangle().fill(color).frame(width: 12, height: 1.5)
+            } else {
+                RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 10, height: 10)
+            }
+            Text(text)
+        }
+    }
+
+    private func growthItem(_ title: String, _ growth: Double?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            if let growth {
+                Text("\(growth >= 0 ? "+" : "")\(Format.percent(growth))")
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(Theme.change(growth))
+            } else {
+                Text("—").font(.headline)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: 股利
