@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import LowtideCore
 
-/// 下載並快取每日批次產生的 JSON。App 不直接呼叫任何外部 API。
+/// 下載並快取每日批次產生的 JSON；自選、最近看過與正在看的股票另外抓證交所即時價。
 @MainActor
 @Observable
 final class MarketStore {
@@ -15,6 +15,12 @@ final class MarketStore {
     private(set) var lastRefresh: Date?
     private var byCode: [String: StockSummary] = [:]
     private var details: [String: StockDetail] = [:]
+    /// 每日批次的原始資料（沒有套用即時價）。
+    private var baseByCode: [String: StockSummary] = [:]
+    private var indexByCode: [String: Int] = [:]
+    private(set) var stocks: [StockSummary] = []
+    /// 即時價：只保留比批次資料新或同一天的。
+    private(set) var liveQuotes: [String: LiveQuote] = [:]
 
     var baseURLString: String {
         get { UserDefaults.standard.string(forKey: Self.baseURLKey) ?? Self.defaultBaseURL }
@@ -24,7 +30,6 @@ final class MarketStore {
         }
     }
 
-    var stocks: [StockSummary] { snapshot?.stocks ?? [] }
 
     init() {
         if let data = try? Data(contentsOf: cacheURL(LowtideJSON.snapshotFile)),
@@ -34,6 +39,39 @@ final class MarketStore {
     }
 
     func stock(_ code: String) -> StockSummary? { byCode[code] }
+
+    /// 價格說明：「即時 13:25」或「收盤 12/04」。
+    func priceCaption(_ code: String) -> String? {
+        if let quote = liveQuotes[code] {
+            let today = quote.date == Self.taipeiToday()
+            let shortDate = String(quote.date.suffix(5)).replacingOccurrences(of: "-", with: "/")
+            if today && MarketHours.isOpen { return "即時 \(quote.time)" }
+            return today ? "今日 \(quote.time)" : "\(shortDate) \(quote.time)"
+        }
+        guard let date = snapshot?.date else { return nil }
+        return "收盤 \(String(date.suffix(5)).replacingOccurrences(of: "-", with: "/"))"
+    }
+
+    /// 抓即時價並套用到這些股票；失敗時沿用收盤價，不顯示錯誤。
+    func refreshLive(_ codes: [String]) async {
+        let targets = Array(Set(codes)).compactMap { baseByCode[$0] }
+        guard !targets.isEmpty, let quotes = try? await LiveQuoteClient.fetch(targets) else { return }
+        let batchDate = snapshot?.date ?? ""
+        for quote in quotes where quote.date >= batchDate {
+            guard liveQuotes[quote.code] != quote, let base = baseByCode[quote.code] else { continue }
+            liveQuotes[quote.code] = quote
+            let updated = base.applying(quote)
+            byCode[quote.code] = updated
+            if let index = indexByCode[quote.code] { stocks[index] = updated }
+        }
+    }
+
+    private static func taipeiToday() -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "Asia/Taipei")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
+    }
 
     /// 下載最新的 stocks.json；失敗時保留快取的舊資料。
     func refresh() async {
@@ -94,7 +132,12 @@ final class MarketStore {
 
     private func apply(_ snapshot: MarketSnapshot) {
         self.snapshot = snapshot
-        byCode = Dictionary(snapshot.stocks.map { ($0.code, $0) }, uniquingKeysWith: { first, _ in first })
+        baseByCode = Dictionary(snapshot.stocks.map { ($0.code, $0) }, uniquingKeysWith: { first, _ in first })
+        indexByCode = Dictionary(snapshot.stocks.enumerated().map { ($0.element.code, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        // 批次資料更新後，比它舊的即時價就不用了。
+        liveQuotes = liveQuotes.filter { $0.value.date >= snapshot.date }
+        stocks = snapshot.stocks.map { stock in liveQuotes[stock.code].map(stock.applying) ?? stock }
+        byCode = Dictionary(stocks.map { ($0.code, $0) }, uniquingKeysWith: { first, _ in first })
         details = [:]
     }
 

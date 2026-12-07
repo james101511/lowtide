@@ -57,6 +57,13 @@ struct StockDetailView: View {
                 .tint(watchlist.contains(code) ? .yellow : Theme.accent)
             }
         }
+        // 正在看的這檔：盤中每 15 秒更新即時價。
+        .task(id: code) {
+            while !Task.isCancelled {
+                await store.refreshLive([code])
+                try? await Task.sleep(for: .seconds(MarketHours.isOpen ? 15 : 600))
+            }
+        }
         .task(id: code) {
             watchlist.recordVisit(code)
             do {
@@ -89,6 +96,11 @@ struct StockDetailView: View {
                     ChangePill(change: stock.change, close: stock.close)
                 }
                 .padding(.top, 4)
+                if let caption = store.priceCaption(stock.code) {
+                    Label(caption, systemImage: caption.hasPrefix("即時") ? "dot.radiowaves.left.and.right" : "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(.horizontal, 4)
