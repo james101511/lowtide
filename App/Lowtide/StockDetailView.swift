@@ -9,7 +9,8 @@ struct StockDetailView: View {
     @Environment(Watchlist.self) private var watchlist
     @State private var detail: StockDetail?
     @State private var loadError: String?
-    @AppStorage("revenuePeriod") private var revenuePeriod: RevenuePeriod = .month
+    @AppStorage("revenuePeriod") private var revenuePeriod: ChartPeriod = .month
+    @AppStorage("epsPeriod") private var epsPeriod: ChartPeriod = .quarter
 
     var body: some View {
         ScrollView {
@@ -207,274 +208,108 @@ struct StockDetailView: View {
     // MARK: EPS
 
     private func epsCard(_ detail: StockDetail) -> some View {
-        let quarters = Array(detail.quarterlyEPS.suffix(8))
-        let annual = Array(detail.annualEPS.suffix(4))
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("每股盈餘").font(.headline)
-                Spacer()
-                Text("單季 · 元").font(.caption).foregroundStyle(.secondary)
-            }
-            if quarters.isEmpty {
-                Text("沒有 EPS 資料").foregroundStyle(.secondary)
-            } else {
-                Chart(quarters, id: \.period) { quarter in
-                    BarMark(x: .value("季", shortQuarter(quarter.period)), y: .value("EPS", quarter.eps), width: .fixed(26))
-                        .cornerRadius(6)
-                        .foregroundStyle(quarter.eps >= 0 ? Theme.accent.gradient : Theme.down.gradient)
-                        .annotation(position: quarter.eps >= 0 ? .top : .bottom, spacing: 4) {
-                            Text(Format.number(quarter.eps))
-                                .font(.caption2.weight(.medium).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                }
-                .chartYAxis {
-                    AxisMarks(position: .leading) { _ in
-                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
-                        AxisValueLabel()
-                    }
-                }
-                .chartXAxis {
-                    AxisMarks { _ in AxisValueLabel() }
-                }
-                .frame(height: 190)
-            }
-            if !annual.isEmpty {
-                Divider()
-                HStack(spacing: 10) {
-                    ForEach(Array(annual.enumerated()), id: \.offset) { index, item in
-                        let previous = index > 0 ? annual[index - 1].eps : nil
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("\(String(item.year)) 全年").font(.caption).foregroundStyle(.secondary)
-                            Text(Format.number(item.eps)).font(.headline.monospacedDigit())
-                            if let previous, previous > 0 {
-                                let growth = (item.eps - previous) / previous
-                                Text("\(growth >= 0 ? "+" : "")\(Format.percent(growth))")
-                                    .font(.caption.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(Theme.change(growth))
-                            } else {
-                                Text(" ").font(.caption)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-        }
-        .card(padding: 18)
-    }
-
-    private func shortQuarter(_ period: String) -> String {
-        // "2026Q3" → "26Q3"
-        String(period.dropFirst(2))
-    }
-
-    // MARK: 月營收
-
-    private enum RevenuePeriod: String, CaseIterable, Identifiable {
-        case month = "月", quarter = "季", year = "年"
-        var id: String { rawValue }
-    }
-
-    private struct RevenueBar: Identifiable {
-        var id: String { key }
-        /// 排序用的鍵：2026-10、2026Q3、2026
-        var key: String
-        /// X 軸標籤
-        var label: String
-        var revenue: Double
-        var lastYear: Double?
-        /// 今年還沒結束的年度（只加到最新月份）
-        var partial = false
-    }
-
-    /// 把月營收合併成季或年。季只取 3 個月都有的；年度取 12 個月都有的，加上今年到最新月份的累計。
-    /// 「去年」都是同樣月份的合計，所以今年累計也能和去年同期比。
-    private func revenueBars(_ months: [MonthRevenue], period: RevenuePeriod) -> [RevenueBar] {
-        let byMonth = Dictionary(months.map { ($0.month, $0.revenue) }, uniquingKeysWith: { _, last in last })
-        func sum(_ keys: [String]) -> Double? {
-            let values = keys.compactMap { byMonth[$0] }
-            return values.count == keys.count ? values.reduce(0, +) : nil
-        }
-        func key(_ year: Int, _ month: Int) -> String { "\(year)-\(month < 10 ? "0" : "")\(month)" }
-        guard let latest = months.map(\.month).max(),
-              let latestYear = Int(latest.prefix(4)), let latestMonth = Int(latest.suffix(2)),
-              let first = months.map(\.month).min(), let firstYear = Int(first.prefix(4)) else { return [] }
-
-        switch period {
-        case .month:
-            return months.suffix(12).map { item in
-                RevenueBar(
-                    key: item.month, label: "\(Int(item.month.suffix(2)) ?? 0)月", revenue: item.revenue,
-                    lastYear: byMonth[ValuationEngine.shiftMonth(item.month, by: -12)]
-                )
-            }
-        case .quarter:
-            var bars: [RevenueBar] = []
-            for year in firstYear...latestYear {
-                for quarter in 1...4 {
-                    let keys = (1...3).map { key(year, (quarter - 1) * 3 + $0) }
-                    guard let revenue = sum(keys) else { continue }
-                    let previous = sum(keys.map { ValuationEngine.shiftMonth($0, by: -12) })
-                    bars.append(RevenueBar(key: "\(year)Q\(quarter)", label: "\(year % 100)Q\(quarter)", revenue: revenue, lastYear: previous))
-                }
-            }
-            return Array(bars.suffix(8))
-        case .year:
-            var bars: [RevenueBar] = []
-            for year in firstYear...latestYear {
-                let last = year == latestYear ? latestMonth : 12
-                let keys = (1...last).map { key(year, $0) }
-                guard let revenue = sum(keys) else { continue }
-                let previous = sum(keys.map { ValuationEngine.shiftMonth($0, by: -12) })
-                let partial = last < 12
-                bars.append(RevenueBar(
-                    key: "\(year)", label: partial ? "\(year) 1–\(last)月" : "\(year)", revenue: revenue,
-                    lastYear: previous, partial: partial
-                ))
-            }
-            return Array(bars.suffix(4))
-        }
-    }
-
-    private func growth(_ bar: RevenueBar?) -> Double? {
-        guard let bar, let last = bar.lastYear, last > 0 else { return nil }
-        return bar.revenue / last - 1
-    }
-
-    private func revenueCard(_ detail: StockDetail) -> some View {
-        let months = detail.monthlyRevenue ?? []
-        let bars = revenueBars(months, period: revenuePeriod)
-        // 金額大的用億元，小公司用百萬元。
-        let useHundredMillion = (bars.map(\.revenue).max() ?? 0) >= 1e9
-        let divisor = useHundredMillion ? 1e8 : 1e6
-        let unit = useHundredMillion ? "億元" : "百萬元"
-        let yearBars = revenueBars(months, period: .year)
-        let yearToDate = yearBars.last.flatMap { $0.partial ? growth($0) : nil }
-
-        let items: [(String, Double?)]
-        switch revenuePeriod {
-        case .month:
-            items = [
-                (bars.last.map { "\(Int($0.key.suffix(2)) ?? 0) 月年增" } ?? "最新年增", growth(bars.last)),
-                ("近 3 個月年增", ValuationEngine.revenueGrowth(months).map { $0 - 1 }),
-                ("今年累計年增", yearToDate),
-            ]
-        case .quarter:
-            let recent = bars.suffix(4)
-            let current = recent.reduce(0) { $0 + $1.revenue }
-            let previous = recent.compactMap(\.lastYear)
-            items = [
-                (bars.last.map { "\($0.label) 年增" } ?? "最新一季年增", growth(bars.last)),
-                ("近 4 季年增", recent.count == 4 && previous.count == 4 ? current / previous.reduce(0, +) - 1 : nil),
-                ("今年累計年增", yearToDate),
+        let bars = PeriodBars.eps(detail.quarterlyEPS, period: epsPeriod)
+        let stats: [PeriodStat]
+        switch epsPeriod {
+        case .month, .quarter:
+            let recent = detail.quarterlyEPS.suffix(4)
+            let previous = detail.quarterlyEPS.dropLast(4).suffix(4)
+            let current = recent.reduce(0) { $0 + $1.eps }
+            let before = previous.reduce(0) { $0 + $1.eps }
+            stats = [
+                .growth(bars.last.map { "\($0.label) 年增" } ?? "最新一季年增", bars.last?.growth),
+                PeriodStat(title: "近 4 季 EPS", text: recent.count == 4 ? Format.number(current) : "—"),
+                .growth("近 4 季年增", recent.count == 4 && previous.count == 4 && before > 0 ? current / before - 1 : nil),
             ]
         case .year:
             let full = bars.last { !$0.partial }
-            items = [
-                (full.map { "\($0.key) 全年年增" } ?? "全年年增", growth(full)),
-                ("今年累計年增", yearToDate),
+            // 和「季」同樣的位置放同樣種類的數字（成長、數值、成長），切換時才不會跳。
+            stats = [
+                .growth(full.map { "\($0.key) 全年年增" } ?? "全年年增", full?.growth),
+                PeriodStat(title: full.map { "\($0.key) 全年 EPS" } ?? "全年 EPS", text: full.map { Format.number($0.value) } ?? "—"),
+                .growth("今年累計年增", bars.last.flatMap { $0.partial ? $0.growth : nil }),
             ]
         }
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("營收").font(.headline)
-                Spacer()
-                Picker("期間", selection: $revenuePeriod) {
-                    ForEach(RevenuePeriod.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 150)
-            }
-            if bars.isEmpty {
-                Text("沒有營收資料").foregroundStyle(.secondary)
-            } else {
-                Chart {
-                    ForEach(bars) { bar in
-                        BarMark(x: .value("期間", bar.key), y: .value("營收", bar.revenue / divisor))
-                            .cornerRadius(4)
-                            .foregroundStyle(Theme.accent.opacity(bar.partial ? 0.55 : 1).gradient)
-                            .annotation(position: .top, spacing: 3) {
-                                if revenuePeriod != .month {
-                                    Text(Format.number(bar.revenue / divisor, digits: bar.revenue / divisor >= 100 ? 0 : 1))
-                                        .font(.caption2.weight(.medium).monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                    }
-                    ForEach(bars.filter { $0.lastYear != nil }) { bar in
-                        LineMark(x: .value("期間", bar.key), y: .value("去年同期", (bar.lastYear ?? 0) / divisor))
-                            .foregroundStyle(Color.secondary)
-                            .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                            .interpolationMethod(.monotone)
-                        PointMark(x: .value("期間", bar.key), y: .value("去年同期", (bar.lastYear ?? 0) / divisor))
-                            .foregroundStyle(Color.secondary)
-                            .symbolSize(14)
-                    }
-                }
-                .chartXAxis {
-                    AxisMarks(values: bars.map(\.key)) { value in
-                        AxisValueLabel {
-                            if let key = value.as(String.self), let bar = bars.first(where: { $0.key == key }) {
-                                Text(revenuePeriod == .month ? "\(Int(key.suffix(2)) ?? 0)" : bar.label)
-                            }
-                        }
-                    }
-                }
-                .chartYAxis {
-                    AxisMarks(position: .leading) { _ in
-                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
-                        AxisValueLabel()
-                    }
-                }
-                .frame(height: 190)
-                HStack(spacing: 14) {
-                    legend(color: Theme.accent, text: revenuePeriod == .month ? "當月營收" : revenuePeriod == .quarter ? "單季營收" : "全年營收")
-                    legend(color: .secondary, text: revenuePeriod == .month ? "去年同月" : "去年同期", dashed: true)
-                    Spacer()
-                    Text(unit)
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                if revenuePeriod == .year, bars.last?.partial == true {
-                    Text("今年只累計到最新公布的月份，去年同期也取同樣的月份比較。")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                Divider()
-                HStack(spacing: 10) {
-                    ForEach(items, id: \.0) { item in growthItem(item.0, item.1) }
-                }
-            }
-        }
-        .card(padding: 18)
+        return PeriodChartCard(
+            title: "每股盈餘",
+            options: [.quarter, .year],
+            period: $epsPeriod,
+            bars: bars,
+            showValues: true,
+            format: { Format.number($0) },
+            barLegend: epsPeriod == .year ? "全年 EPS" : "單季 EPS",
+            lastYearLegend: "去年同期",
+            unit: "元",
+            stats: stats,
+            emptyText: "沒有 EPS 資料"
+        )
     }
 
-    private func legend(color: Color, text: String, dashed: Bool = false) -> some View {
-        HStack(spacing: 5) {
-            if dashed {
-                Rectangle().fill(color).frame(width: 12, height: 1.5)
-            } else {
-                RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 10, height: 10)
-            }
-            Text(text)
-        }
-    }
+    // MARK: 營收
 
-    private func growthItem(_ title: String, _ growth: Double?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            if let growth {
-                Text("\(growth >= 0 ? "+" : "")\(Format.percent(growth))")
-                    .font(.headline.monospacedDigit())
-                    .foregroundStyle(Theme.change(growth))
-            } else {
-                Text("—").font(.headline)
-            }
+    private func revenueCard(_ detail: StockDetail) -> some View {
+        let months = detail.monthlyRevenue ?? []
+        let raw = PeriodBars.revenue(months, period: revenuePeriod)
+        // 金額大的用億元，小公司用百萬元。
+        let useHundredMillion = (raw.map(\.value).max() ?? 0) >= 1e9
+        let divisor = useHundredMillion ? 1e8 : 1e6
+        let bars = raw.map { bar in
+            var scaled = bar
+            scaled.value /= divisor
+            scaled.lastYear = bar.lastYear.map { $0 / divisor }
+            return scaled
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        let yearBars = PeriodBars.revenue(months, period: .year)
+        let yearToDate = yearBars.last.flatMap { $0.partial ? $0.growth : nil }
+
+        let stats: [PeriodStat]
+        switch revenuePeriod {
+        case .month:
+            stats = [
+                .growth(bars.last.map { "\($0.label) 月年增" } ?? "最新年增", bars.last?.growth),
+                .growth("近 3 個月年增", ValuationEngine.revenueGrowth(months).map { $0 - 1 }),
+                .growth("今年累計年增", yearToDate),
+            ]
+        case .quarter:
+            let recent = bars.suffix(4)
+            let previous = recent.compactMap(\.lastYear)
+            let current = recent.reduce(0) { $0 + $1.value }
+            stats = [
+                .growth(bars.last.map { "\($0.label) 年增" } ?? "最新一季年增", bars.last?.growth),
+                .growth("近 4 季年增", recent.count == 4 && previous.count == 4 ? current / previous.reduce(0, +) - 1 : nil),
+                .growth("今年累計年增", yearToDate),
+            ]
+        case .year:
+            let full = bars.filter { !$0.partial }
+            var average: Double?
+            if let first = full.first, let last = full.last, full.count >= 2, first.value > 0 {
+                average = pow(last.value / first.value, 1 / Double(full.count - 1)) - 1
+            }
+            stats = [
+                .growth(full.last.map { "\($0.key) 全年年增" } ?? "全年年增", full.last?.growth),
+                .growth("今年累計年增", yearToDate),
+                .growth(full.count >= 2 ? "近 \(full.count - 1) 年平均年增" : "平均年增", average),
+            ]
+        }
+        let legendText: String
+        switch revenuePeriod {
+        case .month: legendText = "當月營收"
+        case .quarter: legendText = "單季營收"
+        case .year: legendText = "全年營收"
+        }
+        return PeriodChartCard(
+            title: "營收",
+            options: ChartPeriod.allCases,
+            period: $revenuePeriod,
+            bars: bars,
+            showValues: revenuePeriod != .month,
+            format: { Format.number($0, digits: $0 >= 100 ? 0 : 1) },
+            barLegend: legendText,
+            lastYearLegend: revenuePeriod == .month ? "去年同月" : "去年同期",
+            unit: useHundredMillion ? "億元" : "百萬元",
+            stats: stats,
+            emptyText: "沒有營收資料"
+        )
     }
 
     // MARK: 股利

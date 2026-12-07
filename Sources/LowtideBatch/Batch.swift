@@ -189,7 +189,7 @@ struct Runner {
         var refreshed = 0
         for quote in epsQueue {
             do {
-                let rows = try await finMind.statements(quote.code, since: TaipeiDate.string(daysBefore: 3 * 365 + 1, from: now))
+                let rows = try await finMind.statements(quote.code, since: TaipeiDate.string(daysBefore: 5 * 365 + 1, from: now))
                 eps[quote.code] = (DetailBuilder.quarterlyEPS(rows), today)
                 refreshed += 1
                 if refreshed % 50 == 0 { log("  EPS 已更新 \(refreshed) / \(epsQueue.count)") }
@@ -252,7 +252,7 @@ struct Runner {
         return comparable != old
     }
 
-    /// EPS 更新順序：指定代號 → 從沒抓過的（成交量大的優先）→ 最久沒更新的。ETF 沒有 EPS。
+    /// EPS 更新順序：指定代號 → 從沒抓過的（成交量大的優先）→ 只抓過 3 年的（改成 5 年後補齊）→ 最久沒更新的。ETF 沒有 EPS。
     func epsRefreshQueue(quotes: [DailyQuote], existing: [String: StockDetail], today: String) -> [DailyQuote] {
         let stocks = quotes.filter { $0.kind == .stock }
         let priority = config.priorityCodes.compactMap { code in stocks.first { $0.code == code } }
@@ -264,7 +264,15 @@ struct Runner {
             .filter { $0.1 < TaipeiDate.shift(today, days: -30) }
             .sorted { $0.1 < $1.1 }
             .map(\.0)
-        let rest = (never + stale).filter { !config.priorityCodes.contains($0.code) }
+        // 以前只抓 3 年（12 季）；一週內抓過的先不重抓，避免上市未滿 5 年的公司每天重複。
+        let short = stocks
+            .filter { quote in
+                guard let detail = existing[quote.code], let updated = detail.epsUpdatedAt else { return false }
+                return detail.quarterlyEPS.count <= 12 && updated < TaipeiDate.shift(today, days: -7)
+            }
+            .sorted { $0.volume > $1.volume }
+        var seen = Set<String>()
+        let rest = (never + short + stale).filter { seen.insert($0.code).inserted }.filter { !config.priorityCodes.contains($0.code) }
         return Array((priority + rest).prefix(max(0, config.maxRefresh)))
     }
 

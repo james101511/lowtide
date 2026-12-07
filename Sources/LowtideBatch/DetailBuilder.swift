@@ -216,7 +216,7 @@ enum DetailBuilder {
         return (years, cashTTM > 0 ? roundTo(cashTTM, 4) : nil, latestEx)
     }
 
-    /// 財報日期 → 季別：03-31 → Q1 … 12-31 → Q4。保留最近 12 季。
+    /// 財報日期 → 季別：03-31 → Q1 … 12-31 → Q4。保留最近 20 季（5 年）。
     static func quarterlyEPS(_ rows: [FinMindClient.StatementRow]) -> [QuarterEPS] {
         var byPeriod: [String: Double] = [:]
         var revenueByPeriod: [String: Double] = [:]
@@ -240,7 +240,7 @@ enum DetailBuilder {
         return byPeriod
             .map { QuarterEPS(period: $0.key, eps: roundTo($0.value), revenue: revenueByPeriod[$0.key]) }
             .sorted { $0.period < $1.period }
-            .suffix(12)
+            .suffix(20)
             .map { $0 }
     }
 
