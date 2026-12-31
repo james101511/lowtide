@@ -1,1 +1,1 @@
-{"cashDividendTTM":0.888,"code":"00983B","dividends":[{"cash":0.888,"payments":12,"stock":0,"year":2026}],"kind":"etf","latestExDividendDate":"2026-12-03","monthly":[],"name":"大華優利美公債20","quarterlyEPS":[],"schemaVersion":6,"updatedAt":"2026-12-07"}
+{"cashDividendTTM":0.888,"code":"00983B","dividends":[{"cash":0.888,"payments":12,"stock":0,"year":2026},{"cash":0.066,"payments":1,"stock":0,"year":2027}],"kind":"etf","latestExDividendDate":"2026-12-03","monthly":[],"name":"大華優利美公債20","quarterlyEPS":[],"schemaVersion":6,"updatedAt":"2027-01-01"}

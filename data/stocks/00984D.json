@@ -1,1 +1,1 @@
-{"cashDividendTTM":0.68,"code":"00984D","dividends":[{"cash":0.68,"payments":8,"stock":0,"year":2026}],"kind":"etf","latestExDividendDate":"2026-12-01","monthly":[],"name":"主動聯博全球非投","quarterlyEPS":[],"schemaVersion":6,"updatedAt":"2026-12-07"}
+{"cashDividendTTM":0.68,"code":"00984D","dividends":[{"cash":0.68,"payments":8,"stock":0,"year":2026},{"cash":0.085,"payments":1,"stock":0,"year":2027}],"kind":"etf","latestExDividendDate":"2026-12-01","monthly":[],"name":"主動聯博全球非投","quarterlyEPS":[],"schemaVersion":6,"updatedAt":"2027-01-01"}
